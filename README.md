@@ -26,7 +26,7 @@ npm run dev
 - T — reset
 - Tab — hide the sliders
 
-Presets in the panel: Heavy, Floaty, Redline.
+No presets — make your own. **Make default** saves the current sliders and curves as your default (↺ on a slider and Reset all come back to it, and the game starts there on reload). **Setups** are named saves of the whole feel, like themes: dial something in, name it, save it, load it back later. Both live in your browser's local storage and ride along in the Export JSON.
 
 Later, if the movement earns it: water you can skip across, a real playground, hovercars, a garage where the car sits on an omni-treadmill, some puzzly trials.
 

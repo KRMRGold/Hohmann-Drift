@@ -30,3 +30,10 @@ html, body { margin: 0; height: 100%; overflow: hidden; background: #10131f; fon
 #inspector .note { color: #aab; line-height: 1.45; }
 
 #inspector h3 { margin: 14px 0 4px; font-size: 12px; text-transform: uppercase; letter-spacing: .08em; color: #ffb3a0; }
+#inspector .setup-name {
+  width: 100%; margin: 2px 0 4px; padding: 6px 8px; border: 1px solid #4a4f6e;
+  border-radius: 6px; background: #141830; color: #f2f0ea; font: inherit;
+}
+#inspector .setup-row { display: grid; grid-template-columns: 1fr 26px 26px; gap: 4px; margin: 4px 0; }
+#inspector .setup-row button { margin: 0; }
+#inspector .setup-load { text-align: left; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

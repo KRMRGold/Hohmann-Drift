@@ -1,7 +1,7 @@
 import * as THREE from "three";
 import "./style.css";
 
-// hohmanndrift v0.3.0 — movement prototype.
+// hohmanndrift v0.4.0 — movement prototype.
 // The whole point: drift into a turn and keep going, into a spin, out the
 // other side still moving. Velocity, facing, grip and rotation are separate
 // dials on purpose — real tire physics fights that move, so we fake it.
@@ -14,17 +14,11 @@ type Tuning = {
   nose: number; bodyLength: number; bodyWidth: number; bodyHeight: number;
   cabinPos: number; cabinSize: number; wheelSize: number;
 };
-const SHAPE = { nose: 0, bodyLength: 4.6, bodyWidth: 2.0, bodyHeight: 1, cabinPos: -0.35, cabinSize: 1, wheelSize: 1 };
 const CAM = { camSpeedZoom: 4, camMinDist: 8, camSpinPull: 3 };
 
-const PRESETS: Record<string, Tuning> = {
-  Heavy:   { engine: 26, accel: 1,   topSpeed: 42, grip: 7,  driftGrip: 0.7, steer: 1.5, driftTurn: 2.4, spin: 2.1, jump: 9,  airSpin: 4.2, weight: 3.2, camDist: 11, camHeight: 4.2, fovKick: 10, ...CAM, ...SHAPE },
-  Floaty:  { engine: 24, accel: 1,   topSpeed: 40, grip: 4,  driftGrip: 0.5, steer: 1.7, driftTurn: 2.6, spin: 2.2, jump: 12, airSpin: 5.5, weight: 1.6, camDist: 12, camHeight: 5,   fovKick: 8,  ...CAM, ...SHAPE },
-  Redline: { engine: 34, accel: 1.6, topSpeed: 58, grip: 9,  driftGrip: 1.6, steer: 1.9, driftTurn: 3.0, spin: 2.6, jump: 10, airSpin: 6.5, weight: 4.5, camDist: 10, camHeight: 3.6, fovKick: 18, ...CAM, camSpeedZoom: 6, ...SHAPE },
-};
 // Alex's handback 2026-12-30 — still feeling it out, not locked. These are
-// the defaults so the feel persists between sessions; presets stay separate.
-// Per-slider reset (↺) returns to these values.
+// the starting defaults until Alex hits "Make default", which saves their
+// own sliders + curves in localStorage; ↺ and Reset all return to that.
 const DEFAULTS: Tuning = {
   engine: 60, accel: 1, topSpeed: 90, grip: 7, driftGrip: 0.5,
   steer: 2.15, driftTurn: 3.95, spin: 4.1, jump: 11,
@@ -52,14 +46,86 @@ const flatCurve = (): Pt[] => [[0, 1], [1, 1]];
 const curves: Record<CurveKey, Pt[]> = Object.fromEntries(
   Object.keys(CURVE_X).map((k) => [k, flatCurve()]),
 ) as Record<CurveKey, Pt[]>;
-const PRESET_CURVES: Record<string, Partial<Record<CurveKey, Pt[]>>> = {
-  Heavy: {},
-  Floaty: { jump: [[0, 0.7], [0.5, 0.55], [1, 1]] },
-  Redline: {
-    accel: [[0, 1.5], [0.4, 1.15], [1, 0.9]],
-    steer: [[0, 1.1], [1, 0.75]],
-  },
-};
+// --- your default --------------------------------------------------------
+// "Make default" snapshots every slider + curve into localStorage. That
+// snapshot is what ↺ per-slider and "Reset all to default" go back to, and
+// it's where the game starts on reload. No snapshot yet = Alex's handback
+// values above with flat curves.
+type SavedDefault = { tuning: Tuning; curves: Record<CurveKey, Pt[]> };
+const DEFAULT_KEY = "hohmanndrift-default-v1";
+const cloneCurves = (src: Record<CurveKey, Pt[]>): Record<CurveKey, Pt[]> =>
+  Object.fromEntries(
+    (Object.keys(CURVE_X) as CurveKey[]).map((k) => [k, src[k].map((p) => [...p] as Pt)]),
+  ) as Record<CurveKey, Pt[]>;
+function loadDefault(): SavedDefault {
+  const fallback: SavedDefault = {
+    tuning: { ...DEFAULTS },
+    curves: Object.fromEntries(
+      (Object.keys(CURVE_X) as CurveKey[]).map((k) => [k, flatCurve()]),
+    ) as Record<CurveKey, Pt[]>,
+  };
+  try {
+    const raw = localStorage.getItem(DEFAULT_KEY);
+    if (!raw) return fallback;
+    const parsed = JSON.parse(raw) as Partial<SavedDefault>;
+    // Only trust numbers/points that look right; anything else falls back
+    // per-key so a stale or hand-edited save can't break the car.
+    for (const k of Object.keys(DEFAULTS) as (keyof Tuning)[]) {
+      const v = parsed.tuning?.[k];
+      if (typeof v === "number" && Number.isFinite(v)) fallback.tuning[k] = v;
+    }
+    for (const k of Object.keys(CURVE_X) as CurveKey[]) {
+      const pts = parsed.curves?.[k];
+      if (Array.isArray(pts) && pts.length >= 2 &&
+          pts.every((p) => Array.isArray(p) && p.length === 2 && p.every(Number.isFinite)))
+        fallback.curves[k] = pts.map((p) => [p[0], p[1]] as Pt);
+    }
+    return fallback;
+  } catch {
+    return fallback;
+  }
+}
+let savedDefault: SavedDefault = loadDefault();
+// Start where the saved default says.
+Object.assign(tune, savedDefault.tuning);
+for (const k of Object.keys(CURVE_X) as CurveKey[])
+  curves[k] = savedDefault.curves[k].map((p) => [...p] as Pt);
+
+// Named setups — like themes for how the car feels. Each is a full snapshot
+// of sliders + curves, kept in localStorage next to the default.
+type Setup = { name: string } & SavedDefault;
+const SETUPS_KEY = "hohmanndrift-setups-v1";
+function sanitizeSnapshot(raw: unknown): SavedDefault {
+  const base = loadDefault();
+  const parsed = (raw ?? {}) as Partial<SavedDefault>;
+  for (const k of Object.keys(DEFAULTS) as (keyof Tuning)[]) {
+    const v = parsed.tuning?.[k];
+    if (typeof v === "number" && Number.isFinite(v)) base.tuning[k] = v;
+  }
+  for (const k of Object.keys(CURVE_X) as CurveKey[]) {
+    const pts = parsed.curves?.[k];
+    if (Array.isArray(pts) && pts.length >= 2 &&
+        pts.every((p) => Array.isArray(p) && p.length === 2 && p.every(Number.isFinite)))
+      base.curves[k] = pts.map((p) => [p[0], p[1]] as Pt);
+  }
+  return base;
+}
+function loadSetups(): Setup[] {
+  try {
+    const parsed = JSON.parse(localStorage.getItem(SETUPS_KEY) ?? "[]") as unknown;
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter((s): s is { name: string } =>
+        !!s && typeof s === "object" && typeof (s as { name?: unknown }).name === "string")
+      .map((s) => ({ name: s.name, ...sanitizeSnapshot(s) }));
+  } catch {
+    return [];
+  }
+}
+let setups: Setup[] = loadSetups();
+function persistSetups() {
+  try { localStorage.setItem(SETUPS_KEY, JSON.stringify(setups)); } catch { /* session only */ }
+}
 function curveMul(key: CurveKey, x: number): number {
   const pts = curves[key];
   const cx = Math.min(1, Math.max(0, x));
@@ -334,20 +400,94 @@ function refreshSliders() {
   curveCanvas.addEventListener("pointerup", () => (dragIdx = -1));
   curveCanvas.addEventListener("contextmenu", (e) => e.preventDefault());
   curveCanvas.addEventListener("dblclick", () => {
-    if (openCurve) { curves[openCurve] = flatCurve(); drawCurve(); }
+    if (openCurve) {
+      curves[openCurve] = savedDefault.curves[openCurve].map((p) => [...p] as Pt);
+      drawCurve();
+    }
   });
 
-  for (const name of Object.keys(PRESETS)) {
-    const b = document.createElement("button");
-    b.textContent = name;
-    b.onclick = () => {
-      Object.assign(tune, PRESETS[name]);
-      for (const k of Object.keys(CURVE_X) as CurveKey[])
-        curves[k] = (PRESET_CURVES[name][k] ?? flatCurve()).map((p) => [...p] as Pt);
-      buildCar(); refreshSliders(); drawCurve();
-    };
-    inspector.appendChild(b);
-  }
+  const makeDefault = document.createElement("button");
+  makeDefault.textContent = "Make default";
+  makeDefault.title = "Save the current sliders + curves as your default — ↺ and Reset all come back here, even after reload";
+  makeDefault.onclick = () => {
+    savedDefault = { tuning: { ...tune }, curves: cloneCurves(curves) };
+    try { localStorage.setItem(DEFAULT_KEY, JSON.stringify(savedDefault)); } catch { /* private mode: still holds for this session */ }
+    makeDefault.textContent = "Default saved ✓";
+    setTimeout(() => (makeDefault.textContent = "Make default"), 2000);
+  };
+  const resetAll = document.createElement("button");
+  resetAll.textContent = "Reset all to default";
+  resetAll.onclick = () => {
+    Object.assign(tune, savedDefault.tuning);
+    for (const k of Object.keys(CURVE_X) as CurveKey[])
+      curves[k] = savedDefault.curves[k].map((p) => [...p] as Pt);
+    buildCar(); refreshSliders(); drawCurve();
+  };
+  inspector.append(makeDefault, resetAll);
+
+  // Setups: name the current feel, save it, load it back later.
+  const setupsHead = document.createElement("h3");
+  setupsHead.textContent = "Setups";
+  const nameInput = document.createElement("input");
+  nameInput.type = "text";
+  nameInput.placeholder = "Name this setup…";
+  nameInput.className = "setup-name";
+  const saveSetup = document.createElement("button");
+  saveSetup.textContent = "Save setup";
+  const setupList = document.createElement("div");
+  const applySnapshot = (snap: SavedDefault) => {
+    Object.assign(tune, snap.tuning);
+    for (const k of Object.keys(CURVE_X) as CurveKey[])
+      curves[k] = snap.curves[k].map((p) => [...p] as Pt);
+    buildCar(); refreshSliders(); drawCurve();
+  };
+  const renderSetups = () => {
+    setupList.replaceChildren();
+    if (!setups.length) {
+      const empty = document.createElement("p");
+      empty.className = "note";
+      empty.textContent = "No setups yet — dial something in, name it, save it.";
+      setupList.appendChild(empty);
+      return;
+    }
+    setups.forEach((setup, i) => {
+      const row = document.createElement("div");
+      row.className = "setup-row";
+      const load = document.createElement("button");
+      load.className = "setup-load";
+      load.textContent = setup.name;
+      load.title = `Load "${setup.name}"`;
+      load.onclick = () => applySnapshot(setup);
+      const rename = document.createElement("button");
+      rename.className = "mini"; rename.textContent = "✎"; rename.title = "Rename";
+      rename.onclick = () => {
+        const next = prompt("Rename setup", setup.name)?.trim();
+        if (next) { setup.name = next; persistSetups(); renderSetups(); }
+      };
+      const del = document.createElement("button");
+      del.className = "mini"; del.textContent = "×"; del.title = "Delete";
+      del.onclick = () => { setups.splice(i, 1); persistSetups(); renderSetups(); };
+      row.append(load, rename, del);
+      setupList.appendChild(row);
+    });
+  };
+  saveSetup.onclick = () => {
+    const name = nameInput.value.trim() || `Setup ${setups.length + 1}`;
+    const snap: Setup = { name, tuning: { ...tune }, curves: cloneCurves(curves) };
+    const existing = setups.findIndex((s) => s.name === name);
+    if (existing >= 0) setups[existing] = snap; else setups.push(snap);
+    persistSetups(); renderSetups();
+    nameInput.value = "";
+    saveSetup.textContent = existing >= 0 ? "Updated ✓" : "Saved ✓";
+    setTimeout(() => (saveSetup.textContent = "Save setup"), 2000);
+  };
+  nameInput.addEventListener("keydown", (e) => {
+    e.stopPropagation(); // typing a name shouldn't drive the car
+    if (e.key === "Enter") saveSetup.click();
+  });
+  nameInput.addEventListener("keyup", (e) => e.stopPropagation());
+  inspector.append(setupsHead, nameInput, saveSetup, setupList);
+  renderSetups();
   const addSliders = (list: typeof SLIDERS, heading: string) => {
     const hh = document.createElement("h3");
     hh.textContent = heading;
@@ -364,10 +504,11 @@ function refreshSliders() {
     input.oninput = () => { tune[key] = Number(input.value); if (list === SHAPE_SLIDERS) buildCar(); refreshSliders(); };
     const resetBtn = document.createElement("button");
     resetBtn.className = "mini"; resetBtn.textContent = "↺";
-    resetBtn.title = `Reset ${label} to ${DEFAULTS[key]}`;
+    resetBtn.title = `Reset ${label} to your default`;
     resetBtn.onclick = () => {
-      tune[key] = DEFAULTS[key];
-      if (key in CURVE_X) curves[key as CurveKey] = flatCurve();
+      tune[key] = savedDefault.tuning[key];
+      if (key in CURVE_X)
+        curves[key as CurveKey] = savedDefault.curves[key as CurveKey].map((p) => [...p] as Pt);
       if (list === SHAPE_SLIDERS) buildCar();
       refreshSliders(); drawCurve();
     };
@@ -395,7 +536,10 @@ function refreshSliders() {
   const exp = document.createElement("button");
   exp.textContent = "Export settings JSON";
   exp.onclick = async () => {
-    const json = JSON.stringify({ ...tune, curves }, null, 2);
+    const json = JSON.stringify(
+      { ...tune, curves, default: savedDefault, setups },
+      null, 2,
+    );
     try { await navigator.clipboard.writeText(json); exp.textContent = "Copied — paste it back"; }
     catch { exp.textContent = "Copy failed, downloading"; }
     const a = document.createElement("a");
@@ -406,7 +550,7 @@ function refreshSliders() {
   };
   const note = document.createElement("p");
   note.className = "note";
-  note.textContent = "Tab hides this. ↺ resets a slider (and its curve) to default. ∿ opens its curve — y multiplies the slider, flat 1× = no change. The move to test: get speed, hold Shift + steer, and don't let go — the drift should keep rotating into a full spin and catch facing the new way.";
+  note.textContent = "Tab hides this. Make default saves the current sliders + curves as the thing ↺ and Reset all come back to. Setups are named saves of the whole feel. ∿ opens a curve — y multiplies the slider, flat 1× = no change. The move to test: get speed, hold Shift + steer, and don't let go — the drift should keep rotating into a full spin and catch facing the new way.";
   inspector.append(exp, note);
   refreshSliders();
 }

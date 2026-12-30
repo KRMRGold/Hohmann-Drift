@@ -1,7 +1,7 @@
 import * as THREE from "three";
 import "./style.css";
 
-// Hohmann Drift v0.1.0 — movement prototype.
+// hohmanndrift v0.2.0 — movement prototype.
 // The whole point: drift into a turn and keep going, into a spin, out the
 // other side still moving. Velocity, facing, grip and rotation are separate
 // dials on purpose — real tire physics fights that move, so we fake it.
@@ -10,15 +10,27 @@ type Tuning = {
   engine: number; topSpeed: number; grip: number; driftGrip: number;
   steer: number; driftTurn: number; spin: number; jump: number;
   airSpin: number; weight: number; camDist: number; camHeight: number; fovKick: number;
+  nose: number; bodyLength: number; bodyWidth: number; bodyHeight: number;
+  cabinPos: number; cabinSize: number; wheelSize: number;
 };
+const SHAPE = { nose: 0, bodyLength: 4.6, bodyWidth: 2.0, bodyHeight: 1, cabinPos: -0.35, cabinSize: 1, wheelSize: 1 };
 
 const PRESETS: Record<string, Tuning> = {
-  Heavy:   { engine: 26, topSpeed: 42, grip: 7,  driftGrip: 0.7, steer: 1.5, driftTurn: 2.4, spin: 2.1, jump: 9,  airSpin: 4.2, weight: 3.2, camDist: 11, camHeight: 4.2, fovKick: 10 },
-  Floaty:  { engine: 24, topSpeed: 40, grip: 4,  driftGrip: 0.5, steer: 1.7, driftTurn: 2.6, spin: 2.2, jump: 12, airSpin: 5.5, weight: 1.6, camDist: 12, camHeight: 5,   fovKick: 8 },
-  Redline: { engine: 34, topSpeed: 58, grip: 9,  driftGrip: 1.6, steer: 1.9, driftTurn: 3.0, spin: 2.6, jump: 10, airSpin: 6.5, weight: 4.5, camDist: 10, camHeight: 3.6, fovKick: 18 },
+  Heavy:   { engine: 26, topSpeed: 42, grip: 7,  driftGrip: 0.7, steer: 1.5, driftTurn: 2.4, spin: 2.1, jump: 9,  airSpin: 4.2, weight: 3.2, camDist: 11, camHeight: 4.2, fovKick: 10, ...SHAPE },
+  Floaty:  { engine: 24, topSpeed: 40, grip: 4,  driftGrip: 0.5, steer: 1.7, driftTurn: 2.6, spin: 2.2, jump: 12, airSpin: 5.5, weight: 1.6, camDist: 12, camHeight: 5,   fovKick: 8, ...SHAPE },
+  Redline: { engine: 34, topSpeed: 58, grip: 9,  driftGrip: 1.6, steer: 1.9, driftTurn: 3.0, spin: 2.6, jump: 10, airSpin: 6.5, weight: 4.5, camDist: 10, camHeight: 3.6, fovKick: 18, ...SHAPE },
 };
 const tune: Tuning = { ...PRESETS.Heavy };
 
+const SHAPE_SLIDERS: [keyof Tuning, string, number, number, number][] = [
+  ["nose", "Nose length", 0, 2.8, 0.05],
+  ["bodyLength", "Body length", 3.4, 6.4, 0.05],
+  ["bodyWidth", "Body width", 1.4, 2.8, 0.05],
+  ["bodyHeight", "Body height", 0.6, 1.8, 0.05],
+  ["cabinPos", "Cabin position", -1.6, 0.9, 0.05],
+  ["cabinSize", "Cabin size", 0.6, 1.6, 0.05],
+  ["wheelSize", "Wheel size", 0.6, 1.8, 0.05],
+];
 const SLIDERS: [keyof Tuning, string, number, number, number][] = [
   ["engine", "Engine", 8, 60, 1],
   ["topSpeed", "Top speed", 15, 90, 1],
@@ -122,32 +134,47 @@ function box(w: number, h: number, d: number, color: number, x = 0, y = 0, z = 0
 const car = new THREE.Group();
 const body = new THREE.Group(); // pitch/roll live here, yaw on `car`
 car.add(body);
-body.add(box(2.0, 0.55, 4.6, 0xb01e24, 0, 0.55, 0));          // main body, nose +z
-body.add(box(1.9, 0.4, 1.5, 0x8f161c, 0, 0.72, 1.55));        // hood
-body.add(box(0.7, 0.22, 0.9, 0x14141c, 0, 1.0, 1.5));         // scoop
-body.add(box(1.7, 0.55, 1.9, 0x14141c, 0, 1.05, -0.35));      // cabin
-body.add(box(0.5, 0.06, 4.62, 0xf2f0ea, 0, 0.85, 0));         // stripe
-body.add(box(2.05, 0.1, 0.45, 0x14141c, 0, 1.15, -2.25));     // spoiler
-body.add(box(0.12, 0.4, 0.3, 0x14141c, -0.8, 0.9, -2.25));
-body.add(box(0.12, 0.4, 0.3, 0x14141c, 0.8, 0.9, -2.25));
-body.add(box(0.42, 0.18, 0.06, 0xfff2c0, -0.65, 0.62, 2.31, 0xffedb5)); // headlights
-body.add(box(0.42, 0.18, 0.06, 0xfff2c0, 0.65, 0.62, 2.31, 0xffedb5));
-body.add(box(1.7, 0.16, 0.06, 0xff2222, 0, 0.66, -2.31, 0xff2222));     // taillight
 const wheels: { pivot: THREE.Group; spin: THREE.Group }[] = [];
-const wheelGeo = new THREE.CylinderGeometry(0.42, 0.42, 0.36, 18);
-const wheelMat = new THREE.MeshStandardMaterial({ color: 0x0c0c10, roughness: 0.9 });
-for (const [x, z] of [[-0.95, 1.55], [0.95, 1.55], [-0.95, -1.55], [0.95, -1.55]] as const) {
-  const pivot = new THREE.Group();
-  pivot.position.set(x, 0.42, z);
-  const spin = new THREE.Group();
-  const w = new THREE.Mesh(wheelGeo, wheelMat);
-  w.rotation.z = Math.PI / 2;
-  w.castShadow = true;
-  spin.add(w);
-  pivot.add(spin);
-  body.add(pivot);
-  wheels.push({ pivot, spin });
+let wheelRadius = 0.42;
+
+// Rebuilt live from the shape sliders. Nose = extra length out front, so
+// dragging it stretches the hood (and front wheels) ahead of the cabin.
+function buildCar() {
+  for (const child of [...body.children]) {
+    body.remove(child);
+    child.traverse((o) => { if (o instanceof THREE.Mesh) { o.geometry.dispose(); (o.material as THREE.Material).dispose(); } });
+  }
+  wheels.length = 0;
+  const half = tune.bodyLength / 2, front = half + tune.nose, W = tune.bodyWidth, H = tune.bodyHeight;
+  const topY = 0.28 + 0.55 * H;
+  body.add(box(W, 0.55 * H, tune.bodyLength + tune.nose, 0xb01e24, 0, 0.28 + 0.275 * H, tune.nose / 2));
+  body.add(box(W * 0.95, 0.4 * H, 1.5 + tune.nose, 0x8f161c, 0, topY + 0.08 * H, front - (1.5 + tune.nose) / 2)); // hood
+  body.add(box(0.7, 0.22, 0.9, 0x14141c, 0, topY + 0.36 * H, front - 0.8)); // scoop rides the nose
+  body.add(box(W * 0.85, 0.55 * tune.cabinSize, 1.9 * tune.cabinSize, 0x14141c, 0, topY + 0.24 * tune.cabinSize, tune.cabinPos));
+  body.add(box(0.5, 0.06, tune.bodyLength + tune.nose + 0.02, 0xf2f0ea, 0, topY + 0.02, tune.nose / 2)); // stripe
+  body.add(box(W + 0.05, 0.1, 0.45, 0x14141c, 0, topY + 0.34, -half + 0.05)); // spoiler
+  body.add(box(0.12, 0.4, 0.3, 0x14141c, -W * 0.4, topY + 0.1, -half + 0.05));
+  body.add(box(0.12, 0.4, 0.3, 0x14141c, W * 0.4, topY + 0.1, -half + 0.05));
+  body.add(box(0.42, 0.18, 0.06, 0xfff2c0, -W * 0.325, 0.62, front + 0.01, 0xffedb5)); // headlights
+  body.add(box(0.42, 0.18, 0.06, 0xfff2c0, W * 0.325, 0.62, front + 0.01, 0xffedb5));
+  body.add(box(W * 0.85, 0.16, 0.06, 0xff2222, 0, 0.66, -half - 0.01, 0xff2222)); // taillight
+  wheelRadius = 0.42 * tune.wheelSize;
+  const wheelGeo = new THREE.CylinderGeometry(wheelRadius, wheelRadius, 0.36, 18);
+  const wheelMat = new THREE.MeshStandardMaterial({ color: 0x0c0c10, roughness: 0.9 });
+  for (const [x, z] of [[-W / 2 + 0.05, front - 0.75], [W / 2 - 0.05, front - 0.75], [-W / 2 + 0.05, -half + 0.75], [W / 2 - 0.05, -half + 0.75]] as const) {
+    const pivot = new THREE.Group();
+    pivot.position.set(x, wheelRadius, z);
+    const spin = new THREE.Group();
+    const w = new THREE.Mesh(wheelGeo, wheelMat);
+    w.rotation.z = Math.PI / 2;
+    w.castShadow = true;
+    spin.add(w);
+    pivot.add(spin);
+    body.add(pivot);
+    wheels.push({ pivot, spin });
+  }
 }
+buildCar();
 scene.add(car);
 
 // --- state ---------------------------------------------------------------
@@ -174,7 +201,7 @@ const inspector = document.getElementById("inspector")!;
 const outputs = new Map<keyof Tuning, HTMLOutputElement>();
 const inputs = new Map<keyof Tuning, HTMLInputElement>();
 function refreshSliders() {
-  for (const [key] of SLIDERS) {
+  for (const [key] of [...SHAPE_SLIDERS, ...SLIDERS]) {
     inputs.get(key)!.value = String(tune[key]);
     outputs.get(key)!.textContent = tune[key].toFixed(2).replace(/\.?0+$/, "");
   }
@@ -186,10 +213,14 @@ function refreshSliders() {
   for (const name of Object.keys(PRESETS)) {
     const b = document.createElement("button");
     b.textContent = name;
-    b.onclick = () => { Object.assign(tune, PRESETS[name]); refreshSliders(); };
+    b.onclick = () => { Object.assign(tune, PRESETS[name]); buildCar(); refreshSliders(); };
     inspector.appendChild(b);
   }
-  for (const [key, label, min, max, step] of SLIDERS) {
+  const addSliders = (list: typeof SLIDERS, heading: string) => {
+    const hh = document.createElement("h3");
+    hh.textContent = heading;
+    inspector.appendChild(hh);
+    for (const [key, label, min, max, step] of list) {
     const row = document.createElement("div");
     row.className = "row";
     const lab = document.createElement("label");
@@ -198,11 +229,14 @@ function refreshSliders() {
     lab.appendChild(out);
     const input = document.createElement("input");
     input.type = "range"; input.min = String(min); input.max = String(max); input.step = String(step);
-    input.oninput = () => { tune[key] = Number(input.value); refreshSliders(); };
+    input.oninput = () => { tune[key] = Number(input.value); if (list === SHAPE_SLIDERS) buildCar(); refreshSliders(); };
     row.append(lab, input);
     inspector.appendChild(row);
     outputs.set(key, out); inputs.set(key, input);
-  }
+    }
+  };
+  addSliders(SHAPE_SLIDERS, "Car shape \u2014 nose first");
+  addSliders(SLIDERS, "Driving");
   const exp = document.createElement("button");
   exp.textContent = "Export settings JSON";
   exp.onclick = async () => {
@@ -211,7 +245,7 @@ function refreshSliders() {
     catch { exp.textContent = "Copy failed, downloading"; }
     const a = document.createElement("a");
     a.href = URL.createObjectURL(new Blob([json], { type: "application/json" }));
-    a.download = "hohmann-drift-tuning.json";
+    a.download = "hohmanndrift-tuning.json";
     a.click();
     setTimeout(() => (exp.textContent = "Export settings JSON"), 2500);
   };
@@ -318,7 +352,7 @@ function frame() {
   car.position.copy(pos);
   car.rotation.y = yaw;
   body.rotation.set(pitch, 0, roll);
-  const wheelSpin = vel.dot(fwd.set(Math.sin(yaw), 0, Math.cos(yaw))) * dt / 0.42;
+  const wheelSpin = vel.dot(fwd.set(Math.sin(yaw), 0, Math.cos(yaw))) * dt / wheelRadius;
   wheels.forEach((w, i) => {
     w.spin.rotation.x += wheelSpin;
     if (i < 2) w.pivot.rotation.y = ((down("KeyA", "ArrowLeft") ? 1 : 0) - (down("KeyD", "ArrowRight") ? 1 : 0)) * 0.42;

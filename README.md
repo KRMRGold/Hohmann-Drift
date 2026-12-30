@@ -1,17 +1,20 @@
-# Hohmann Drift
+# hohmanndrift
 
 A car game about not stopping the drift. Drift into a turn and keep going — into a spin, out the other side, still moving. Heavy car, redline energy.
 
-Right now it's a movement prototype: one boxy muscle car, a flat lot with cones and a ramp, and a panel of sliders. The sliders are the point — tweak how it feels, hit Export, paste the JSON back.
+Right now it's a movement prototype: one boxy muscle car, a flat lot with cones and a ramp, and a panel of sliders, car shape included — nose length first. The sliders are the point — tweak how it feels, hit Export, paste the JSON back.
 
-## Run it
+## Play it
+
+https://krmrgold.github.io/Hohmann-Drift/ — Chrome, not Brave (it ran badly in Brave on my machine, fine in Chrome).
+
+## Run it locally
 
 ```
 npm install
 npm run dev
 ```
 
-Use Chrome. It ran badly in Brave on my machine, fine in Chrome.
 
 ## Controls
 

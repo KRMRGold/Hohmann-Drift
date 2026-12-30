@@ -13,7 +13,12 @@ html, body { margin: 0; height: 100%; overflow: hidden; background: #10131f; fon
 }
 #inspector.hidden { display: none; }
 #inspector h2 { margin: 0 0 10px; font-size: 15px; letter-spacing: .04em; }
-#inspector .row { display: grid; grid-template-columns: 1fr 44px; align-items: center; gap: 2px 8px; margin: 7px 0; }
+#inspector .row { display: grid; grid-template-columns: 1fr 26px 26px; align-items: center; gap: 2px 6px; margin: 7px 0; }
+#inspector button.mini { margin: 0; padding: 2px 0; font-size: 13px; line-height: 1.2; text-align: center; }
+#inspector .curve-panel { margin: 2px 0 10px; padding: 8px; border: 1px solid #333a5e; border-radius: 8px; background: #141830; }
+#inspector .curve-panel.hidden { display: none; }
+#inspector .curve-title { font-size: 11px; color: #aab; line-height: 1.4; margin-bottom: 6px; }
+#inspector .curve-panel canvas { width: 100%; height: auto; display: block; touch-action: none; cursor: crosshair; }
 #inspector .row label { grid-column: 1 / -1; display: flex; justify-content: space-between; }
 #inspector .row output { font-family: ui-monospace, monospace; color: #ffb3a0; }
 #inspector input[type="range"] { width: 100%; accent-color: #e63b2e; }

@@ -2,7 +2,7 @@
 
 A car game about not stopping the drift. Drift into a turn and keep going — into a spin, out the other side, still moving. Heavy car, redline energy.
 
-Right now it's a movement prototype: one boxy muscle car, a flat lot with cones and a ramp, and a panel of sliders, car shape included — nose length first. The sliders are the point — tweak how it feels, hit Export, paste the JSON back.
+Right now it's a movement prototype: one boxy muscle car, a flat lot with cones and a ramp, and a panel of sliders, car shape included — nose length first. The sliders are the point — tweak how it feels, hit Export, paste the JSON back. Every slider has a ↺ reset, and most driving settings have a ∿ curve graph (acceleration vs speed, steering vs speed, jump hang time, camera vs speed...) where the curve multiplies the slider.
 
 ## Play it
 

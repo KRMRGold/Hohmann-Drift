@@ -1,26 +1,76 @@
 import * as THREE from "three";
 import "./style.css";
 
-// hohmanndrift v0.2.0 — movement prototype.
+// hohmanndrift v0.3.0 — movement prototype.
 // The whole point: drift into a turn and keep going, into a spin, out the
 // other side still moving. Velocity, facing, grip and rotation are separate
 // dials on purpose — real tire physics fights that move, so we fake it.
 
 type Tuning = {
-  engine: number; topSpeed: number; grip: number; driftGrip: number;
+  engine: number; accel: number; topSpeed: number; grip: number; driftGrip: number;
   steer: number; driftTurn: number; spin: number; jump: number;
   airSpin: number; weight: number; camDist: number; camHeight: number; fovKick: number;
+  camSpeedZoom: number; camMinDist: number; camSpinPull: number;
   nose: number; bodyLength: number; bodyWidth: number; bodyHeight: number;
   cabinPos: number; cabinSize: number; wheelSize: number;
 };
 const SHAPE = { nose: 0, bodyLength: 4.6, bodyWidth: 2.0, bodyHeight: 1, cabinPos: -0.35, cabinSize: 1, wheelSize: 1 };
+const CAM = { camSpeedZoom: 4, camMinDist: 8, camSpinPull: 3 };
 
 const PRESETS: Record<string, Tuning> = {
-  Heavy:   { engine: 26, topSpeed: 42, grip: 7,  driftGrip: 0.7, steer: 1.5, driftTurn: 2.4, spin: 2.1, jump: 9,  airSpin: 4.2, weight: 3.2, camDist: 11, camHeight: 4.2, fovKick: 10, ...SHAPE },
-  Floaty:  { engine: 24, topSpeed: 40, grip: 4,  driftGrip: 0.5, steer: 1.7, driftTurn: 2.6, spin: 2.2, jump: 12, airSpin: 5.5, weight: 1.6, camDist: 12, camHeight: 5,   fovKick: 8, ...SHAPE },
-  Redline: { engine: 34, topSpeed: 58, grip: 9,  driftGrip: 1.6, steer: 1.9, driftTurn: 3.0, spin: 2.6, jump: 10, airSpin: 6.5, weight: 4.5, camDist: 10, camHeight: 3.6, fovKick: 18, ...SHAPE },
+  Heavy:   { engine: 26, accel: 1,   topSpeed: 42, grip: 7,  driftGrip: 0.7, steer: 1.5, driftTurn: 2.4, spin: 2.1, jump: 9,  airSpin: 4.2, weight: 3.2, camDist: 11, camHeight: 4.2, fovKick: 10, ...CAM, ...SHAPE },
+  Floaty:  { engine: 24, accel: 1,   topSpeed: 40, grip: 4,  driftGrip: 0.5, steer: 1.7, driftTurn: 2.6, spin: 2.2, jump: 12, airSpin: 5.5, weight: 1.6, camDist: 12, camHeight: 5,   fovKick: 8,  ...CAM, ...SHAPE },
+  Redline: { engine: 34, accel: 1.6, topSpeed: 58, grip: 9,  driftGrip: 1.6, steer: 1.9, driftTurn: 3.0, spin: 2.6, jump: 10, airSpin: 6.5, weight: 4.5, camDist: 10, camHeight: 3.6, fovKick: 18, ...CAM, camSpeedZoom: 6, ...SHAPE },
 };
-const tune: Tuning = { ...PRESETS.Heavy };
+// Alex's handback 2026-12-30 — still feeling it out, not locked. These are
+// the defaults so the feel persists between sessions; presets stay separate.
+// Per-slider reset (↺) returns to these values.
+const DEFAULTS: Tuning = {
+  engine: 60, accel: 1, topSpeed: 90, grip: 7, driftGrip: 0.5,
+  steer: 2.15, driftTurn: 3.95, spin: 4.1, jump: 11,
+  airSpin: 7, weight: 4, camDist: 9.5, camHeight: 4.9, fovKick: 0,
+  ...CAM,
+  nose: 1.3, bodyLength: 4.95, bodyWidth: 2.1, bodyHeight: 1.05,
+  cabinPos: -0.05, cabinSize: 1.05, wheelSize: 1,
+};
+const tune: Tuning = { ...DEFAULTS };
+
+// --- curves --------------------------------------------------------------
+// Most driving settings get a curve: x is a normalized input (speed, drift
+// angle, air time...), y multiplies the slider value. Flat at 1 = slider
+// behaves exactly as before. Shape sliders don't get graphs.
+type CurveKey = "engine" | "accel" | "grip" | "driftGrip" | "steer" | "driftTurn"
+  | "spin" | "jump" | "airSpin" | "weight" | "camDist" | "camHeight" | "fovKick";
+const CURVE_X: Record<CurveKey, string> = {
+  engine: "speed", accel: "speed", grip: "speed", driftGrip: "drift angle",
+  steer: "speed", driftTurn: "speed", spin: "drift angle",
+  jump: "hold time (gravity ×)", airSpin: "air time", weight: "speed",
+  camDist: "speed", camHeight: "speed", fovKick: "speed",
+};
+type Pt = [number, number];
+const flatCurve = (): Pt[] => [[0, 1], [1, 1]];
+const curves: Record<CurveKey, Pt[]> = Object.fromEntries(
+  Object.keys(CURVE_X).map((k) => [k, flatCurve()]),
+) as Record<CurveKey, Pt[]>;
+const PRESET_CURVES: Record<string, Partial<Record<CurveKey, Pt[]>>> = {
+  Heavy: {},
+  Floaty: { jump: [[0, 0.7], [0.5, 0.55], [1, 1]] },
+  Redline: {
+    accel: [[0, 1.5], [0.4, 1.15], [1, 0.9]],
+    steer: [[0, 1.1], [1, 0.75]],
+  },
+};
+function curveMul(key: CurveKey, x: number): number {
+  const pts = curves[key];
+  const cx = Math.min(1, Math.max(0, x));
+  for (let i = 1; i < pts.length; i++) {
+    if (cx <= pts[i][0]) {
+      const [x0, y0] = pts[i - 1], [x1, y1] = pts[i];
+      return y0 + (y1 - y0) * (x1 === x0 ? 0 : (cx - x0) / (x1 - x0));
+    }
+  }
+  return pts[pts.length - 1][1];
+}
 
 const SHAPE_SLIDERS: [keyof Tuning, string, number, number, number][] = [
   ["nose", "Nose length", 0, 2.8, 0.05],
@@ -32,8 +82,9 @@ const SHAPE_SLIDERS: [keyof Tuning, string, number, number, number][] = [
   ["wheelSize", "Wheel size", 0.6, 1.8, 0.05],
 ];
 const SLIDERS: [keyof Tuning, string, number, number, number][] = [
-  ["engine", "Engine", 8, 60, 1],
-  ["topSpeed", "Top speed", 15, 90, 1],
+  ["engine", "Engine", 8, 90, 1],
+  ["accel", "Acceleration (launch punch)", 0, 3, 0.05],
+  ["topSpeed", "Top speed", 15, 120, 1],
   ["grip", "Grip", 1, 16, 0.1],
   ["driftGrip", "Grip while drifting", 0, 5, 0.1],
   ["steer", "Steering", 0.5, 3.5, 0.05],
@@ -45,6 +96,9 @@ const SLIDERS: [keyof Tuning, string, number, number, number][] = [
   ["camDist", "Camera distance", 6, 20, 0.5],
   ["camHeight", "Camera height", 2, 9, 0.1],
   ["fovKick", "FOV kick at speed", 0, 30, 1],
+  ["camSpeedZoom", "Camera speed zoom (max pullback)", 0, 12, 0.5],
+  ["camMinDist", "Camera minimum distance", 4, 16, 0.5],
+  ["camSpinPull", "Camera spin pullback", 0, 10, 0.5],
 ];
 
 // --- scene ---------------------------------------------------------------
@@ -210,10 +264,88 @@ function refreshSliders() {
   const h = document.createElement("h2");
   h.textContent = "Tuning — tweak, export, hand it back";
   inspector.appendChild(h);
+  // One shared curve editor, moved under whichever row is open.
+  const curvePanel = document.createElement("div");
+  curvePanel.className = "curve-panel hidden";
+  const curveTitle = document.createElement("div");
+  curveTitle.className = "curve-title";
+  const curveCanvas = document.createElement("canvas");
+  curveCanvas.width = 232; curveCanvas.height = 112;
+  curvePanel.append(curveTitle, curveCanvas);
+  let openCurve: CurveKey | null = null;
+  const CW = 232, CH = 112, PAD = 10, YMAX = 2;
+  const toPx = (p: Pt): Pt => [PAD + p[0] * (CW - 2 * PAD), CH - PAD - (p[1] / YMAX) * (CH - 2 * PAD)];
+  const fromPx = (x: number, y: number): Pt => [
+    Math.min(1, Math.max(0, (x - PAD) / (CW - 2 * PAD))),
+    Math.min(YMAX, Math.max(0, ((CH - PAD - y) / (CH - 2 * PAD)) * YMAX)),
+  ];
+  function drawCurve() {
+    if (!openCurve) return;
+    const ctx = curveCanvas.getContext("2d")!;
+    ctx.clearRect(0, 0, CW, CH);
+    ctx.strokeStyle = "#333a5e"; ctx.lineWidth = 1;
+    for (const gy of [0, 0.5, 1, 1.5, 2]) {
+      const [, py] = toPx([0, gy]);
+      ctx.beginPath(); ctx.moveTo(PAD, py); ctx.lineTo(CW - PAD, py); ctx.stroke();
+    }
+    ctx.fillStyle = "#8a90b8"; ctx.font = "9px system-ui";
+    ctx.fillText("2×", 0, toPx([0, 2])[1] + 3);
+    ctx.fillText("1×", 0, toPx([0, 1])[1] + 3);
+    ctx.fillText("0", 2, toPx([0, 0])[1] + 3);
+    const pts = curves[openCurve];
+    ctx.strokeStyle = "#e63b2e"; ctx.lineWidth = 2; ctx.beginPath();
+    pts.forEach((p, i) => { const [px, py] = toPx(p); i ? ctx.lineTo(px, py) : ctx.moveTo(px, py); });
+    ctx.stroke();
+    ctx.fillStyle = "#f2f0ea";
+    for (const p of pts) { const [px, py] = toPx(p); ctx.beginPath(); ctx.arc(px, py, 4, 0, 7); ctx.fill(); }
+  }
+  let dragIdx = -1;
+  const canvasPos = (e: PointerEvent): Pt => {
+    const r = curveCanvas.getBoundingClientRect();
+    return [(e.clientX - r.left) * (CW / r.width), (e.clientY - r.top) * (CH / r.height)];
+  };
+  curveCanvas.addEventListener("pointerdown", (e) => {
+    if (!openCurve) return;
+    const [mx, my] = canvasPos(e);
+    const pts = curves[openCurve];
+    dragIdx = pts.findIndex((p) => { const [px, py] = toPx(p); return Math.hypot(px - mx, py - my) < 12; });
+    if (e.button === 2) { // right-click a middle point deletes it
+      if (dragIdx > 0 && dragIdx < pts.length - 1) pts.splice(dragIdx, 1);
+      dragIdx = -1; drawCurve(); return;
+    }
+    if (dragIdx < 0) { // click empty space adds a point there
+      const np = fromPx(mx, my);
+      dragIdx = pts.findIndex((p) => p[0] > np[0]);
+      pts.splice(dragIdx, 0, np);
+    }
+    curveCanvas.setPointerCapture(e.pointerId);
+    drawCurve();
+  });
+  curveCanvas.addEventListener("pointermove", (e) => {
+    if (!openCurve || dragIdx < 0) return;
+    const pts = curves[openCurve];
+    const [nx, ny] = fromPx(...canvasPos(e));
+    const lo = dragIdx === 0 ? 0 : pts[dragIdx - 1][0] + 0.02;
+    const hi = dragIdx === pts.length - 1 ? 1 : pts[dragIdx + 1][0] - 0.02;
+    pts[dragIdx] = [dragIdx === 0 || dragIdx === pts.length - 1 ? pts[dragIdx][0] : Math.min(hi, Math.max(lo, nx)),
+      Math.round(ny * 100) / 100];
+    drawCurve();
+  });
+  curveCanvas.addEventListener("pointerup", () => (dragIdx = -1));
+  curveCanvas.addEventListener("contextmenu", (e) => e.preventDefault());
+  curveCanvas.addEventListener("dblclick", () => {
+    if (openCurve) { curves[openCurve] = flatCurve(); drawCurve(); }
+  });
+
   for (const name of Object.keys(PRESETS)) {
     const b = document.createElement("button");
     b.textContent = name;
-    b.onclick = () => { Object.assign(tune, PRESETS[name]); buildCar(); refreshSliders(); };
+    b.onclick = () => {
+      Object.assign(tune, PRESETS[name]);
+      for (const k of Object.keys(CURVE_X) as CurveKey[])
+        curves[k] = (PRESET_CURVES[name][k] ?? flatCurve()).map((p) => [...p] as Pt);
+      buildCar(); refreshSliders(); drawCurve();
+    };
     inspector.appendChild(b);
   }
   const addSliders = (list: typeof SLIDERS, heading: string) => {
@@ -230,7 +362,30 @@ function refreshSliders() {
     const input = document.createElement("input");
     input.type = "range"; input.min = String(min); input.max = String(max); input.step = String(step);
     input.oninput = () => { tune[key] = Number(input.value); if (list === SHAPE_SLIDERS) buildCar(); refreshSliders(); };
-    row.append(lab, input);
+    const resetBtn = document.createElement("button");
+    resetBtn.className = "mini"; resetBtn.textContent = "↺";
+    resetBtn.title = `Reset ${label} to ${DEFAULTS[key]}`;
+    resetBtn.onclick = () => {
+      tune[key] = DEFAULTS[key];
+      if (key in CURVE_X) curves[key as CurveKey] = flatCurve();
+      if (list === SHAPE_SLIDERS) buildCar();
+      refreshSliders(); drawCurve();
+    };
+    row.append(lab, input, resetBtn);
+    if (key in CURVE_X) {
+      const curveBtn = document.createElement("button");
+      curveBtn.className = "mini"; curveBtn.textContent = "∿";
+      curveBtn.title = `${label} curve vs ${CURVE_X[key as CurveKey]}`;
+      curveBtn.onclick = () => {
+        if (openCurve === key) { openCurve = null; curvePanel.classList.add("hidden"); return; }
+        openCurve = key as CurveKey;
+        curveTitle.textContent = `${label} × vs ${CURVE_X[openCurve]} — drag points, click adds, right-click deletes, double-click resets`;
+        row.after(curvePanel);
+        curvePanel.classList.remove("hidden");
+        drawCurve();
+      };
+      row.appendChild(curveBtn);
+    }
     inspector.appendChild(row);
     outputs.set(key, out); inputs.set(key, input);
     }
@@ -240,7 +395,7 @@ function refreshSliders() {
   const exp = document.createElement("button");
   exp.textContent = "Export settings JSON";
   exp.onclick = async () => {
-    const json = JSON.stringify(tune, null, 2);
+    const json = JSON.stringify({ ...tune, curves }, null, 2);
     try { await navigator.clipboard.writeText(json); exp.textContent = "Copied — paste it back"; }
     catch { exp.textContent = "Copy failed, downloading"; }
     const a = document.createElement("a");
@@ -251,7 +406,7 @@ function refreshSliders() {
   };
   const note = document.createElement("p");
   note.className = "note";
-  note.textContent = "Tab hides this. The move to test: get speed, hold Shift + steer, and don't let go — the drift should keep rotating into a full spin and catch facing the new way.";
+  note.textContent = "Tab hides this. ↺ resets a slider (and its curve) to default. ∿ opens its curve — y multiplies the slider, flat 1× = no change. The move to test: get speed, hold Shift + steer, and don't let go — the drift should keep rotating into a full spin and catch facing the new way.";
   inspector.append(exp, note);
   refreshSliders();
 }
@@ -271,27 +426,35 @@ function step(dt: number) {
   const speed = Math.hypot(vel.x, vel.z);
   driftAngle = speed > 3 ? Math.acos(THREE.MathUtils.clamp(fSpeed / speed, -1, 1)) : 0;
 
+  const speedFrac = THREE.MathUtils.clamp(speed / tune.topSpeed, 0, 1);
+  const driftFrac = THREE.MathUtils.clamp(driftAngle / (Math.PI / 2), 0, 1);
   if (grounded) {
-    // Engine / brake / reverse.
-    if (throttle > 0 && fSpeed < tune.topSpeed) vel.addScaledVector(fwd, tune.engine * dt);
-    if (throttle < 0) vel.addScaledVector(fwd, (fSpeed > 1 ? -tune.engine * 1.4 : -tune.engine * 0.55) * dt);
+    // Engine / brake / reverse. Acceleration multiplies engine force —
+    // slider sets overall punch, its curve shapes where in the speed range
+    // the punch lives (front-load it for launch, taper it near top speed).
+    const engineNow = tune.engine * curveMul("engine", speedFrac);
+    if (throttle > 0 && fSpeed < tune.topSpeed)
+      vel.addScaledVector(fwd, engineNow * tune.accel * curveMul("accel", speedFrac) * dt);
+    if (throttle < 0) vel.addScaledVector(fwd, (fSpeed > 1 ? -engineNow * 1.4 : -engineNow * 0.55) * dt);
     if (handbrake) vel.multiplyScalar(Math.exp(-0.22 * dt));
     vel.x *= Math.exp(-0.12 * dt); vel.z *= Math.exp(-0.12 * dt); // drag
 
     // Grip: kill sideways velocity. Low while drifting = the car slides
     // along its old line while the nose rotates. That gap is the game.
-    const gripNow = handbrake ? tune.driftGrip : tune.grip;
+    const gripNow = handbrake
+      ? tune.driftGrip * curveMul("driftGrip", driftFrac)
+      : tune.grip * curveMul("grip", speedFrac);
     vel.addScaledVector(right, -rSpeed * (1 - Math.exp(-gripNow * dt)));
 
     // Steering: heavier car = yaw chases the target slower.
     const speedFactor = THREE.MathUtils.clamp(speed / 9, 0, 1) * (fSpeed < -0.5 ? -1 : 1);
-    let targetYawVel = steerIn * tune.steer * speedFactor;
-    if (handbrake) targetYawVel = steerIn * tune.driftTurn * Math.max(speedFactor, 0.25);
+    let targetYawVel = steerIn * tune.steer * curveMul("steer", speedFrac) * speedFactor;
+    if (handbrake) targetYawVel = steerIn * tune.driftTurn * curveMul("driftTurn", speedFrac) * Math.max(speedFactor, 0.25);
     // Spin continuation: already sideways and still holding it? Keep rotating
     // past the drift instead of settling. Release Shift to catch grip.
     if (handbrake && steerIn !== 0 && driftAngle > 0.45)
-      targetYawVel += steerIn * tune.spin;
-    yawVel += (targetYawVel - yawVel) * (1 - Math.exp(-tune.weight * dt));
+      targetYawVel += steerIn * tune.spin * curveMul("spin", driftFrac);
+    yawVel += (targetYawVel - yawVel) * (1 - Math.exp(-tune.weight * curveMul("weight", speedFrac) * dt));
     yaw += yawVel * dt;
 
     if (down("Space")) { vel.y = tune.jump; grounded = false; airTime = 0; }
@@ -300,14 +463,21 @@ function step(dt: number) {
     pitch += (0 - pitch) * Math.min(1, 8 * dt);
   } else {
     airTime += dt;
-    if (down("KeyQ")) rollVel += tune.airSpin * 3.2 * dt;
-    if (down("KeyE")) rollVel -= tune.airSpin * 3.2 * dt;
-    if (down("KeyR")) pitchVel -= tune.airSpin * 3.2 * dt;
-    if (down("KeyF")) pitchVel += tune.airSpin * 3.2 * dt;
+    const airSpinNow = tune.airSpin * curveMul("airSpin", airTime / 1.5) * 3.2;
+    if (down("KeyQ")) rollVel += airSpinNow * dt;
+    if (down("KeyE")) rollVel -= airSpinNow * dt;
+    if (down("KeyR")) pitchVel -= airSpinNow * dt;
+    if (down("KeyF")) pitchVel += airSpinNow * dt;
     rollVel *= Math.exp(-0.7 * dt); pitchVel *= Math.exp(-0.7 * dt);
     roll += rollVel * dt; pitch += pitchVel * dt;
     yaw += yawVel * dt; // spin carries into the air
-    vel.y -= 22 * dt;
+    // Jump curve = gravity multiplier over hold time while Space is held and
+    // rising. Dip it mid-curve for hang time. Letting go early = heavier
+    // gravity = short hop. Falling is always plain gravity.
+    const gravity = vel.y > 0
+      ? 22 * (down("Space") ? curveMul("jump", airTime / 0.7) : 1.6)
+      : 22;
+    vel.y -= gravity * dt;
   }
 
   const prevGround = groundHeight(pos.x, pos.z);
@@ -358,14 +528,34 @@ function frame() {
     if (i < 2) w.pivot.rotation.y = ((down("KeyA", "ArrowLeft") ? 1 : 0) - (down("KeyD", "ArrowRight") ? 1 : 0)) * 0.42;
   });
 
-  // Chase cam: stays behind the velocity-ish heading, lags the spin so you
-  // can see the car rotate inside the frame.
+  // Chase cam: lags the spin so you can see the car rotate inside the frame,
+  // but the distance is banded. Desired distance = camDist + speed zoom
+  // (capped by the slider, scaled by speed) + spin pullback while rotating
+  // hard. After the laggy lerp, horizontal distance is clamped into
+  // [camMinDist, desired + 1.5] so it can't drift way out at speed or creep
+  // in too close when stopped / spinning in place.
   const speed = Math.hypot(vel.x, vel.z);
-  tmp.set(pos.x - Math.sin(yaw) * tune.camDist, pos.y + tune.camHeight, pos.z - Math.cos(yaw) * tune.camDist);
+  const speedFrac = THREE.MathUtils.clamp(speed / tune.topSpeed, 0, 1);
+  const spinAmt = THREE.MathUtils.clamp(Math.abs(yawVel) / 3, 0, 1);
+  const desiredDist = tune.camDist * curveMul("camDist", speedFrac)
+    + tune.camSpeedZoom * speedFrac
+    + tune.camSpinPull * spinAmt;
+  tmp.set(pos.x - Math.sin(yaw) * desiredDist,
+    pos.y + tune.camHeight * curveMul("camHeight", speedFrac),
+    pos.z - Math.cos(yaw) * desiredDist);
   camera.position.lerp(tmp, 1 - Math.exp(-3.2 * dt));
+  {
+    const dx = camera.position.x - pos.x, dz = camera.position.z - pos.z;
+    const dist = Math.hypot(dx, dz);
+    const clamped = THREE.MathUtils.clamp(dist, tune.camMinDist, desiredDist + 1.5);
+    if (dist > 0.001 && clamped !== dist) {
+      camera.position.x = pos.x + (dx / dist) * clamped;
+      camera.position.z = pos.z + (dz / dist) * clamped;
+    }
+  }
   camTarget.lerp(tmp.set(pos.x, pos.y + 1.2, pos.z), 1 - Math.exp(-9 * dt));
   camera.lookAt(camTarget);
-  const targetFov = 62 + tune.fovKick * THREE.MathUtils.clamp(speed / tune.topSpeed, 0, 1);
+  const targetFov = 62 + tune.fovKick * curveMul("fovKick", speedFrac) * speedFrac;
   if (Math.abs(camera.fov - targetFov) > 0.05) { camera.fov += (targetFov - camera.fov) * Math.min(1, 4 * dt); camera.updateProjectionMatrix(); }
   sun.position.set(pos.x + 40, 60, pos.z - 30);
   sun.target.position.copy(pos);

@@ -25,7 +25,7 @@ npm run dev
 - R / F — front flip / backflip in the air
 - R — flip back upright when overturned (landing on the roof doesn't auto-reset)
 - T — reset
-- Tab — hide the sliders
+- Tab — hide the sliders. Panel sections (Setups, Car shape, Driving, Camera) fold away with their ▾ arrows and remember how you left them
 
 No presets — make your own. **Make default** saves the current sliders and curves as your default (↺ on a slider and Reset all come back to it, and the game starts there on reload). **Setups** are named saves of the whole feel, like themes: dial something in, name it, save it, load it back later. Both live in your browser's local storage and ride along in the Export JSON.
 

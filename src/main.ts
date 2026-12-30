@@ -167,6 +167,8 @@ const SLIDERS: [keyof Tuning, string, number, number, number][] = [
   ["jump", "Jump", 3, 20, 0.25],
   ["airSpin", "Air roll / flip speed", 1, 10, 0.1],
   ["weight", "Weight (higher = heavier)", 0.5, 8, 0.1],
+];
+const CAMERA_SLIDERS: [keyof Tuning, string, number, number, number][] = [
   ["camDist", "Camera distance", 6, 20, 0.5],
   ["camHeight", "Camera height", 2, 9, 0.1],
   ["fovKick", "FOV kick at speed", 0, 30, 1],
@@ -350,7 +352,7 @@ const inspector = document.getElementById("inspector")!;
 const outputs = new Map<keyof Tuning, HTMLOutputElement>();
 const inputs = new Map<keyof Tuning, HTMLInputElement>();
 function refreshSliders() {
-  for (const [key] of [...SHAPE_SLIDERS, ...SLIDERS]) {
+  for (const [key] of [...SHAPE_SLIDERS, ...SLIDERS, ...CAMERA_SLIDERS]) {
     inputs.get(key)!.value = String(tune[key]);
     outputs.get(key)!.textContent = tune[key].toFixed(2).replace(/\.?0+$/, "");
   }
@@ -435,6 +437,33 @@ function refreshSliders() {
     }
   });
 
+  // Collapsible inspector sections; open/closed remembered per section.
+  const SECTION_KEY = "hohmanndrift-sections-v1";
+  let sectionState: Record<string, boolean> = {};
+  try { sectionState = JSON.parse(localStorage.getItem(SECTION_KEY) ?? "{}"); } catch { /* fresh */ }
+  const makeSection = (id: string, title: string, defaultOpen: boolean) => {
+    const head = document.createElement("button");
+    head.className = "section-head";
+    head.type = "button";
+    const body = document.createElement("div");
+    body.className = "section-body";
+    let open = sectionState[id] ?? defaultOpen;
+    const render = () => {
+      head.textContent = `${open ? "\u25be" : "\u25b8"} ${title}`;
+      head.setAttribute("aria-expanded", String(open));
+      body.classList.toggle("hidden", !open);
+    };
+    head.onclick = () => {
+      open = !open;
+      sectionState[id] = open;
+      try { localStorage.setItem(SECTION_KEY, JSON.stringify(sectionState)); } catch { /* private mode */ }
+      render();
+    };
+    render();
+    inspector.append(head, body);
+    return body;
+  };
+
   const makeDefault = document.createElement("button");
   makeDefault.textContent = "Make default";
   makeDefault.title = "Save the current sliders + curves as your default — ↺ and Reset all come back here, even after reload";
@@ -455,8 +484,6 @@ function refreshSliders() {
   inspector.append(makeDefault, resetAll);
 
   // Setups: name the current feel, save it, load it back later.
-  const setupsHead = document.createElement("h3");
-  setupsHead.textContent = "Setups";
   const nameInput = document.createElement("input");
   nameInput.type = "text";
   nameInput.placeholder = "Name this setup…";
@@ -515,12 +542,10 @@ function refreshSliders() {
     if (e.key === "Enter") saveSetup.click();
   });
   nameInput.addEventListener("keyup", (e) => e.stopPropagation());
-  inspector.append(setupsHead, nameInput, saveSetup, setupList);
+  makeSection("setups", "Setups", true).append(nameInput, saveSetup, setupList);
   renderSetups();
-  const addSliders = (list: typeof SLIDERS, heading: string) => {
-    const hh = document.createElement("h3");
-    hh.textContent = heading;
-    inspector.appendChild(hh);
+  const addSliders = (list: typeof SLIDERS, heading: string, id: string, defaultOpen: boolean) => {
+    const body = makeSection(id, heading, defaultOpen);
     for (const [key, label, min, max, step] of list) {
     const row = document.createElement("div");
     row.className = "row";
@@ -556,12 +581,13 @@ function refreshSliders() {
       };
       row.appendChild(curveBtn);
     }
-    inspector.appendChild(row);
+    body.appendChild(row);
     outputs.set(key, out); inputs.set(key, input);
     }
   };
-  addSliders(SHAPE_SLIDERS, "Car shape \u2014 nose first");
-  addSliders(SLIDERS, "Driving");
+  addSliders(SHAPE_SLIDERS, "Car shape \u2014 nose first", "shape", true);
+  addSliders(SLIDERS, "Driving", "driving", true);
+  addSliders(CAMERA_SLIDERS, "Camera", "camera", false);
   const exp = document.createElement("button");
   exp.textContent = "Export settings JSON";
   exp.onclick = async () => {

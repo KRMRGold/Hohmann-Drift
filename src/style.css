@@ -37,3 +37,11 @@ html, body { margin: 0; height: 100%; overflow: hidden; background: #10131f; fon
 #inspector .setup-row { display: grid; grid-template-columns: 1fr 26px 26px; gap: 4px; margin: 4px 0; }
 #inspector .setup-row button { margin: 0; }
 #inspector .setup-load { text-align: left; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+#inspector .section-head {
+  display: block; width: 100%; margin: 14px 0 4px; padding: 2px 0; border: 0; border-radius: 0;
+  background: none; text-align: left; font-size: 12px; font-weight: 700;
+  text-transform: uppercase; letter-spacing: .08em; color: #ffb3a0; cursor: pointer;
+}
+#inspector .section-head:hover { background: none; color: #ffd2c4; }
+#inspector .section-body.hidden { display: none; }

@@ -302,10 +302,16 @@ const pos = new THREE.Vector3(0, 0, -12);
 const vel = new THREE.Vector3();
 let yaw = 0, yawVel = 0, pitch = 0, roll = 0, pitchVel = 0, rollVel = 0;
 let grounded = true, airTime = 0;
+// Landed on the roof/side: stays that way until R flips it back. No auto-reset.
+let overturned = false;
 const keys = new Set<string>();
 addEventListener("keydown", (e) => {
   if (e.code === "Tab") { e.preventDefault(); inspector.classList.toggle("hidden"); }
   if (e.code === "Space") e.preventDefault();
+  // R on the ground while overturned = flip upright in place. In the air R
+  // is still the front flip (held, in step()). Keydown, not held, so holding
+  // R through a bad landing doesn't instantly undo the overturn.
+  if (e.code === "KeyR" && grounded && overturned) flipUpright();
   keys.add(e.code);
 });
 addEventListener("keyup", (e) => keys.delete(e.code));
@@ -314,6 +320,17 @@ const down = (...codes: string[]) => codes.some((c) => keys.has(c));
 function reset() {
   pos.set(0, 0, -12); vel.set(0, 0, 0);
   yaw = yawVel = pitch = roll = pitchVel = rollVel = 0;
+  overturned = false;
+}
+
+// Flip back onto the wheels where you are: same spot, same heading, keep
+// whatever speed you still have, small hop so it reads as a flip not a snap.
+function flipUpright() {
+  pitch = roll = pitchVel = rollVel = 0;
+  overturned = false;
+  vel.y = 3;
+  grounded = false;
+  airTime = 0;
 }
 
 // --- inspector -----------------------------------------------------------
@@ -572,7 +589,13 @@ function step(dt: number) {
 
   const speedFrac = THREE.MathUtils.clamp(speed / tune.topSpeed, 0, 1);
   const driftFrac = THREE.MathUtils.clamp(driftAngle / (Math.PI / 2), 0, 1);
-  if (grounded) {
+  if (grounded && overturned) {
+    // On the roof/side: no engine, no steering, no jump — just scrub to a
+    // stop and wait for R. Pitch/roll stay exactly as landed.
+    vel.x *= Math.exp(-2.2 * dt); vel.z *= Math.exp(-2.2 * dt);
+    yawVel *= Math.exp(-2.2 * dt);
+    yaw += yawVel * dt;
+  } else if (grounded) {
     // Engine / brake / reverse. Acceleration multiplies engine force —
     // slider sets overall punch, its curve shapes where in the speed range
     // the punch lives (front-load it for launch, taper it near top speed).
@@ -629,17 +652,23 @@ function step(dt: number) {
   const gh = groundHeight(pos.x, pos.z);
   if (pos.y <= gh) {
     if (!grounded && airTime > 0.15) {
-      // Landing forgiveness: near a full roll/flip snaps upright, way off
-      // scrubs speed instead of punishing with a crash state.
+      // Landing: near a full roll/flip counts as landed on the wheels.
+      // Way off = overturned — scrub speed and stay on the roof/side as
+      // landed until R flips the car back. No auto-reset.
       const off = (a: number) => Math.abs(((a + Math.PI) % (Math.PI * 2)) - Math.PI);
-      if (off(pitch) < 0.9 && off(roll) < 0.9) { pitch = roll = 0; }
-      else { vel.x *= 0.45; vel.z *= 0.45; pitch = roll = 0; }
+      const norm = (a: number) => ((a + Math.PI) % (Math.PI * 2) + Math.PI * 2) % (Math.PI * 2) - Math.PI;
+      if (off(pitch) < 0.9 && off(roll) < 0.9) { pitch = roll = 0; overturned = false; }
+      else {
+        vel.x *= 0.45; vel.z *= 0.45;
+        pitch = norm(pitch); roll = norm(roll);
+        overturned = true;
+      }
       pitchVel = rollVel = 0;
     }
     // Leaving the ramp lip at speed launches the car.
     if (grounded && prevGround > 1 && gh === 0 && vel.y <= 0) {
       vel.y = speed * (RAMP.height / (RAMP.z1 - RAMP.z0)) * 0.85;
-      grounded = false; airTime = 0;
+      grounded = false; airTime = 0; overturned = false;
     } else {
       pos.y = gh;
       if (vel.y < 0) vel.y = 0;
@@ -706,7 +735,7 @@ function frame() {
 
   fpsFrames++; fpsTime += dt;
   if (fpsTime >= 0.5) { fps = Math.round(fpsFrames / fpsTime); fpsFrames = 0; fpsTime = 0; }
-  stats.textContent = `${fps} fps · drift ${Math.round(THREE.MathUtils.radToDeg(driftAngle))}°${grounded ? "" : " · air"}`;
+  stats.textContent = `${fps} fps · drift ${Math.round(THREE.MathUtils.radToDeg(driftAngle))}°${grounded ? "" : " · air"}${overturned ? " · overturned — R to flip" : ""}`;
   speedEl.textContent = String(Math.round(speed * 3.6));
   renderer.render(scene, camera);
 }

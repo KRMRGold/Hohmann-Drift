@@ -1,7 +1,7 @@
 import * as THREE from "three";
 import "./style.css";
 
-// hohmanndrift v0.4.2 — movement prototype.
+// hohmanndrift v0.4.3 — movement prototype.
 // The whole point: drift into a turn and keep going, into a spin, out the
 // other side still moving. Velocity, facing, grip and rotation are separate
 // dials on purpose — real tire physics fights that move, so we fake it.
@@ -11,12 +11,18 @@ type Tuning = {
   steer: number; driftTurn: number; spin: number; jump: number;
   airSpin: number; weight: number; camDist: number; camHeight: number; fovKick: number;
   camSpeedZoom: number; camMinDist: number; camSpinPull: number; camSmooth: number;
+  camSpring: number; camDamping: number; camLookahead: number;
   nose: number; bodyLength: number; bodyWidth: number; bodyHeight: number;
   cabinPos: number; cabinSize: number; wheelSize: number;
 };
 // Camera defaults stay near-fixed: speed/spin pullback is a slow drift of
 // a unit or so, not a pump on every throttle or steering input.
-const CAM = { camSpeedZoom: 1, camMinDist: 8, camSpinPull: 1, camSmooth: 1 };
+const CAM = {
+  camSpeedZoom: 1, camMinDist: 8, camSpinPull: 1, camSmooth: 1,
+  // Spring chase: stiffness is the spring constant (omega = sqrt of it),
+  // damping 1 = critically damped (fastest settle, no overshoot).
+  camSpring: 45, camDamping: 1, camLookahead: 0.18,
+};
 
 // Alex's handback 2026-12-30 — still feeling it out, not locked. These are
 // the starting defaults until Alex hits "Make default", which saves their
@@ -168,6 +174,9 @@ const SLIDERS: [keyof Tuning, string, number, number, number][] = [
   ["camMinDist", "Camera minimum distance", 4, 16, 0.5],
   ["camSpinPull", "Camera spin pullback", 0, 10, 0.5],
   ["camSmooth", "Camera smoothing (higher = lazier)", 0.2, 3, 0.1],
+  ["camSpring", "Camera spring stiffness", 2, 140, 1],
+  ["camDamping", "Camera spring damping (1 = critical)", 0.3, 1.8, 0.05],
+  ["camLookahead", "Camera lookahead (velocity)", 0, 0.6, 0.02],
 ];
 
 // --- scene ---------------------------------------------------------------
@@ -689,17 +698,26 @@ const speedEl = document.getElementById("speed")!;
 const clock = new THREE.Clock();
 let fpsFrames = 0, fpsTime = 0, fps = 0;
 const camTarget = new THREE.Vector3();
-// Smoothed camera state. The camera sits at a fixed offset from the car —
-// smoothed heading, distance and height — instead of lerping a position
-// toward a target that jumps with speed/spin. That old setup pumped:
-// throttle moved the target out, braking/turning cut the corner and the
-// minimum-distance clamp shoved it back. Now distance only ever drifts
-// slowly toward its desired value, so turns and speed changes don't
-// push or pull the camera at all.
+// Spring chase camera state. An anchor point sits behind the car at the
+// desired distance/height; the camera is a spring chasing that anchor
+// (the Unreal/Unity/Godot chase cam), so it lags in turns and you see the
+// car rotate inside the frame. Two guards keep the old push/pull pumping
+// from coming back: the desired distance itself only drifts slowly
+// (speed/spin inputs are low-passed, distance state eases at ~0.45/s),
+// and after the spring integrates, horizontal distance is held inside a
+// generous band around that slow desired value — the spring shapes the
+// path, the band owns the distance.
 let camYaw = 0, camDistState = -1, camHeightState = 0;
 let camSpeedFrac = 0, camSpinAmt = 0;
-// Tiny hook so headless tests can read the actual camera distance.
-(window as unknown as { __camDist: () => number }).__camDist = () => camDistState;
+const camPos = new THREE.Vector3();
+const camVel = new THREE.Vector3();
+const camAnchor = new THREE.Vector3();
+const camLookState = new THREE.Vector3();
+// Tiny hook so headless tests can read the actual camera distance and lag.
+(window as unknown as { __camDist: () => number }).__camDist = () =>
+  Math.hypot(camera.position.x - pos.x, camera.position.z - pos.z);
+(window as unknown as { __camYawErr: () => number }).__camYawErr = () =>
+  Math.atan2(Math.sin(yaw - camYaw), Math.cos(yaw - camYaw));
 
 function frame() {
   requestAnimationFrame(frame);
@@ -715,12 +733,7 @@ function frame() {
     if (i < 2) w.pivot.rotation.y = ((down("KeyA", "ArrowLeft") ? 1 : 0) - (down("KeyD", "ArrowRight") ? 1 : 0)) * 0.42;
   });
 
-  // Chase cam, stable version: heading follows with lag so you can see the
-  // car rotate inside the frame during a spin, but distance/height are
-  // heavily damped state, not a position chasing a moving target. Speed
-  // and spin inputs are low-passed first, then distance drifts toward its
-  // desired value at ~0.45/s — a throttle stab or a turn changes the
-  // distance by almost nothing; sustained speed eases it out slowly.
+  // Spring chase cam: anchor behind the car, camera springs after it.
   const speed = Math.hypot(vel.x, vel.z);
   const smooth = Math.max(tune.camSmooth, 0.05);
   const damp = (rate: number) => 1 - Math.exp(-(rate / smooth) * dt);
@@ -733,19 +746,65 @@ function frame() {
   const desiredHeight = tune.camHeight * curveMul("camHeight", camSpeedFrac);
   if (camDistState < 0) { // first frame: start exactly at desired
     camYaw = yaw; camDistState = desiredDist; camHeightState = desiredHeight;
+    camPos.set(pos.x - Math.sin(camYaw) * camDistState, pos.y + camHeightState,
+      pos.z - Math.cos(camYaw) * camDistState);
+    camVel.set(0, 0, 0);
+    camLookState.set(pos.x, pos.y + 1.2, pos.z);
   }
-  // Shortest-way heading follow.
+  // Anchor heading follows the car with lag, so in a spin the anchor (and
+  // camera) stay put while the car rotates inside the frame.
   const yawErr = Math.atan2(Math.sin(yaw - camYaw), Math.cos(yaw - camYaw));
-  camYaw += yawErr * damp(4);
+  camYaw += yawErr * damp(2.6);
   camDistState += (desiredDist - camDistState) * damp(0.45);
   camHeightState += (desiredHeight - camHeightState) * damp(0.9);
-  camera.position.set(
+  camAnchor.set(
     pos.x - Math.sin(camYaw) * camDistState,
     pos.y + camHeightState,
     pos.z - Math.cos(camYaw) * camDistState,
   );
-  camTarget.set(pos.x, pos.y + 1.2, pos.z);
-  camera.lookAt(camTarget);
+  // Teleport (T reset): snap instead of springing across the lot.
+  if (camPos.distanceTo(camAnchor) > camDistState * 3) {
+    camPos.copy(camAnchor); camVel.set(0, 0, 0); camYaw = yaw;
+  }
+  // Critically-damped spring by default: accel = k*(anchor-pos) - c*vel
+  // with c = 2*sqrt(k)*damping. Damping is against velocity relative to
+  // the anchor (which moves with the car) — damping against world velocity
+  // leaves a steady-state trail that grows with speed, i.e. the camera
+  // pulling back on every acceleration. Relative damping: no trail at
+  // constant speed, lag only when the anchor actually swings in a turn.
+  // Smoothing slider softens the spring too. Substep so a stiff spring
+  // stays stable at low frame rates.
+  const k = tune.camSpring / smooth;
+  const c = 2 * Math.sqrt(k) * tune.camDamping;
+  const sub = 4, sdt = dt / sub;
+  for (let i = 0; i < sub; i++) {
+    camVel.x += (k * (camAnchor.x - camPos.x) - c * (camVel.x - vel.x)) * sdt;
+    camVel.y += (k * (camAnchor.y - camPos.y) - c * (camVel.y - vel.y)) * sdt;
+    camVel.z += (k * (camAnchor.z - camPos.z) - c * (camVel.z - vel.z)) * sdt;
+    camPos.addScaledVector(camVel, sdt);
+  }
+  // Distance band: radial clamp around the slow desired distance. Generous
+  // (±1.25) so the spring still shapes turns, tight enough that throttle,
+  // brake and steering can't pump the camera in and out.
+  const dx = camPos.x - pos.x, dz = camPos.z - pos.z;
+  const horiz = Math.hypot(dx, dz);
+  const banded = THREE.MathUtils.clamp(horiz, Math.max(2, camDistState - 1.25), camDistState + 1.25);
+  if (horiz > 0.001 && banded !== horiz) {
+    camPos.x = pos.x + (dx / horiz) * banded;
+    camPos.z = pos.z + (dz / horiz) * banded;
+  }
+  camPos.y = Math.max(camPos.y, 1.1); // never under the lot
+  camera.position.copy(camPos);
+  // Velocity lookahead: aim ahead of the car along where it's actually
+  // going (capped), smoothed so the aim point doesn't jitter. Horizon
+  // stays level — up is always world up, however the car rolls/flips.
+  tmp.copy(vel).multiplyScalar(tune.camLookahead);
+  tmp.y = 0;
+  if (tmp.length() > 10) tmp.setLength(10);
+  camTarget.set(pos.x + tmp.x, pos.y + 1.2, pos.z + tmp.z);
+  camLookState.lerp(camTarget, damp(6));
+  camera.up.set(0, 1, 0);
+  camera.lookAt(camLookState);
   const targetFov = 62 + tune.fovKick * curveMul("fovKick", camSpeedFrac) * camSpeedFrac;
   if (Math.abs(camera.fov - targetFov) > 0.05) { camera.fov += (targetFov - camera.fov) * damp(1.2); camera.updateProjectionMatrix(); }
   sun.position.set(pos.x + 40, 60, pos.z - 30);

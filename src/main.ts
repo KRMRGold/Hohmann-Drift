@@ -1,7 +1,7 @@
 import * as THREE from "three";
 import "./style.css";
 
-// hohmanndrift v0.4.0 — movement prototype.
+// hohmanndrift v0.4.2 — movement prototype.
 // The whole point: drift into a turn and keep going, into a spin, out the
 // other side still moving. Velocity, facing, grip and rotation are separate
 // dials on purpose — real tire physics fights that move, so we fake it.
@@ -10,11 +10,13 @@ type Tuning = {
   engine: number; accel: number; topSpeed: number; grip: number; driftGrip: number;
   steer: number; driftTurn: number; spin: number; jump: number;
   airSpin: number; weight: number; camDist: number; camHeight: number; fovKick: number;
-  camSpeedZoom: number; camMinDist: number; camSpinPull: number;
+  camSpeedZoom: number; camMinDist: number; camSpinPull: number; camSmooth: number;
   nose: number; bodyLength: number; bodyWidth: number; bodyHeight: number;
   cabinPos: number; cabinSize: number; wheelSize: number;
 };
-const CAM = { camSpeedZoom: 4, camMinDist: 8, camSpinPull: 3 };
+// Camera defaults stay near-fixed: speed/spin pullback is a slow drift of
+// a unit or so, not a pump on every throttle or steering input.
+const CAM = { camSpeedZoom: 1, camMinDist: 8, camSpinPull: 1, camSmooth: 1 };
 
 // Alex's handback 2026-12-30 — still feeling it out, not locked. These are
 // the starting defaults until Alex hits "Make default", which saves their
@@ -165,6 +167,7 @@ const SLIDERS: [keyof Tuning, string, number, number, number][] = [
   ["camSpeedZoom", "Camera speed zoom (max pullback)", 0, 12, 0.5],
   ["camMinDist", "Camera minimum distance", 4, 16, 0.5],
   ["camSpinPull", "Camera spin pullback", 0, 10, 0.5],
+  ["camSmooth", "Camera smoothing (higher = lazier)", 0.2, 3, 0.1],
 ];
 
 // --- scene ---------------------------------------------------------------
@@ -686,6 +689,17 @@ const speedEl = document.getElementById("speed")!;
 const clock = new THREE.Clock();
 let fpsFrames = 0, fpsTime = 0, fps = 0;
 const camTarget = new THREE.Vector3();
+// Smoothed camera state. The camera sits at a fixed offset from the car —
+// smoothed heading, distance and height — instead of lerping a position
+// toward a target that jumps with speed/spin. That old setup pumped:
+// throttle moved the target out, braking/turning cut the corner and the
+// minimum-distance clamp shoved it back. Now distance only ever drifts
+// slowly toward its desired value, so turns and speed changes don't
+// push or pull the camera at all.
+let camYaw = 0, camDistState = -1, camHeightState = 0;
+let camSpeedFrac = 0, camSpinAmt = 0;
+// Tiny hook so headless tests can read the actual camera distance.
+(window as unknown as { __camDist: () => number }).__camDist = () => camDistState;
 
 function frame() {
   requestAnimationFrame(frame);
@@ -701,35 +715,39 @@ function frame() {
     if (i < 2) w.pivot.rotation.y = ((down("KeyA", "ArrowLeft") ? 1 : 0) - (down("KeyD", "ArrowRight") ? 1 : 0)) * 0.42;
   });
 
-  // Chase cam: lags the spin so you can see the car rotate inside the frame,
-  // but the distance is banded. Desired distance = camDist + speed zoom
-  // (capped by the slider, scaled by speed) + spin pullback while rotating
-  // hard. After the laggy lerp, horizontal distance is clamped into
-  // [camMinDist, desired + 1.5] so it can't drift way out at speed or creep
-  // in too close when stopped / spinning in place.
+  // Chase cam, stable version: heading follows with lag so you can see the
+  // car rotate inside the frame during a spin, but distance/height are
+  // heavily damped state, not a position chasing a moving target. Speed
+  // and spin inputs are low-passed first, then distance drifts toward its
+  // desired value at ~0.45/s — a throttle stab or a turn changes the
+  // distance by almost nothing; sustained speed eases it out slowly.
   const speed = Math.hypot(vel.x, vel.z);
-  const speedFrac = THREE.MathUtils.clamp(speed / tune.topSpeed, 0, 1);
-  const spinAmt = THREE.MathUtils.clamp(Math.abs(yawVel) / 3, 0, 1);
-  const desiredDist = tune.camDist * curveMul("camDist", speedFrac)
-    + tune.camSpeedZoom * speedFrac
-    + tune.camSpinPull * spinAmt;
-  tmp.set(pos.x - Math.sin(yaw) * desiredDist,
-    pos.y + tune.camHeight * curveMul("camHeight", speedFrac),
-    pos.z - Math.cos(yaw) * desiredDist);
-  camera.position.lerp(tmp, 1 - Math.exp(-3.2 * dt));
-  {
-    const dx = camera.position.x - pos.x, dz = camera.position.z - pos.z;
-    const dist = Math.hypot(dx, dz);
-    const clamped = THREE.MathUtils.clamp(dist, tune.camMinDist, desiredDist + 1.5);
-    if (dist > 0.001 && clamped !== dist) {
-      camera.position.x = pos.x + (dx / dist) * clamped;
-      camera.position.z = pos.z + (dz / dist) * clamped;
-    }
+  const smooth = Math.max(tune.camSmooth, 0.05);
+  const damp = (rate: number) => 1 - Math.exp(-(rate / smooth) * dt);
+  camSpeedFrac += (THREE.MathUtils.clamp(speed / tune.topSpeed, 0, 1) - camSpeedFrac) * damp(0.6);
+  camSpinAmt += (THREE.MathUtils.clamp(Math.abs(yawVel) / 3, 0, 1) - camSpinAmt) * damp(0.6);
+  const desiredDist = Math.max(tune.camMinDist,
+    tune.camDist * curveMul("camDist", camSpeedFrac)
+    + tune.camSpeedZoom * camSpeedFrac
+    + tune.camSpinPull * camSpinAmt);
+  const desiredHeight = tune.camHeight * curveMul("camHeight", camSpeedFrac);
+  if (camDistState < 0) { // first frame: start exactly at desired
+    camYaw = yaw; camDistState = desiredDist; camHeightState = desiredHeight;
   }
-  camTarget.lerp(tmp.set(pos.x, pos.y + 1.2, pos.z), 1 - Math.exp(-9 * dt));
+  // Shortest-way heading follow.
+  const yawErr = Math.atan2(Math.sin(yaw - camYaw), Math.cos(yaw - camYaw));
+  camYaw += yawErr * damp(4);
+  camDistState += (desiredDist - camDistState) * damp(0.45);
+  camHeightState += (desiredHeight - camHeightState) * damp(0.9);
+  camera.position.set(
+    pos.x - Math.sin(camYaw) * camDistState,
+    pos.y + camHeightState,
+    pos.z - Math.cos(camYaw) * camDistState,
+  );
+  camTarget.set(pos.x, pos.y + 1.2, pos.z);
   camera.lookAt(camTarget);
-  const targetFov = 62 + tune.fovKick * curveMul("fovKick", speedFrac) * speedFrac;
-  if (Math.abs(camera.fov - targetFov) > 0.05) { camera.fov += (targetFov - camera.fov) * Math.min(1, 4 * dt); camera.updateProjectionMatrix(); }
+  const targetFov = 62 + tune.fovKick * curveMul("fovKick", camSpeedFrac) * camSpeedFrac;
+  if (Math.abs(camera.fov - targetFov) > 0.05) { camera.fov += (targetFov - camera.fov) * damp(1.2); camera.updateProjectionMatrix(); }
   sun.position.set(pos.x + 40, 60, pos.z - 30);
   sun.target.position.copy(pos);
 

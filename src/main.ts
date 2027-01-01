@@ -1,7 +1,7 @@
 import * as THREE from "three";
 import "./style.css";
 
-// hohmanndrift v0.12.5 — movement prototype.
+// hohmanndrift v0.13.0 — movement prototype + garage test mode (G).
 // The whole point: drift into a turn and keep going, into a spin, out the
 // other side still moving. Velocity, facing, grip and rotation are separate
 // dials on purpose — real tire physics fights that move, so we fake it.
@@ -280,6 +280,38 @@ function cycleView() {
   graphics.view = CAM_VIEWS[(CAM_VIEWS.indexOf(graphics.view) + 1) % CAM_VIEWS.length];
   persistGraphics();
 }
+// --- garage / omni-treadmill test mode -----------------------------------
+// G toggles it. The car stays centered on a pad and the ground scrolls
+// under it (omni-treadmill, like the garage idea from the design doc),
+// so each feature can be tested in isolation with readouts instead of
+// driving across the bowl to set it up again. Stations:
+//   drift — constant speed held for you, target drift angle + hold timer.
+//           This is the "just get the drift right" station: W/S sets the
+//           held speed, Shift+steer, watch the angle, tweak sliders live.
+//   jump  — jump / flip / roll with air time, peak, rotation + landing
+//           readouts. Drive in place on the treadmill.
+//   spin  — constant speed, count full handbrake spins.
+//   water — constant speed over water: skip hops above the Water skip
+//           speed slider, sink below it. W/S crosses the threshold.
+// Physics is the real step() with a flat surface override and the car
+// pinned to the pad center — same grip/steer/spin numbers as the bowl,
+// nothing re-implemented. Entering saves where you were; G again puts
+// you back there.
+type GarageStation = "drift" | "jump" | "spin" | "water";
+let garage = false;
+let garageStation: GarageStation = "drift";
+const GARAGE_CENTER = { x: 0, z: -12 }; // spawn: clear of pond/road/props
+let garageSpeed = 40;        // held speed (units/s) on constant-speed stations
+let garageTarget = 45;       // target drift angle, degrees
+let garageHold = 0, garageBestHold = 0;
+let garageSpinCum = 0;       // cumulative handbrake yaw, radians
+let garageAirPeak = 0, garagePitchCum = 0, garageRollCum = 0;
+let garageLastLanding = "—";
+let garageSaved: {
+  x: number; y: number; z: number; vx: number; vy: number; vz: number;
+  yaw: number; pitch: number; roll: number; overturned: boolean;
+} | null = null;
+
 const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: "high-performance" });
 renderer.setPixelRatio(graphics.renderScale);
 renderer.setSize(innerWidth, innerHeight);
@@ -412,6 +444,7 @@ const arenaScale = () => THREE.MathUtils.clamp(tune.arenaSize / 240, 0.45, 2.9);
 const rampLength = (r: RampDef) =>
   r.length * arenaScale() * THREE.MathUtils.clamp(tune.rampHeight / 3.2, 1, 3.4);
 function rampHeightAt(x: number, z: number): number {
+  if (garage) return 0; // treadmill pad is flat
   let h = 0;
   const as = arenaScale();
   for (const r of RAMPS) {
@@ -629,6 +662,11 @@ const _surf: Surface = { h: 0, nx: 0, ny: 1, nz: 0, road: false, lat: 0, s: 0 };
 // one is there, else the bowl/ramp heightfield. Shared result object —
 // read immediately, like groundNormal's.
 function surfaceAt(x: number, z: number, refY: number): Surface {
+  if (garage) { // flat pad, no bowl/road/ramps under the treadmill
+    _surf.h = 0; _surf.nx = 0; _surf.ny = 1; _surf.nz = 0;
+    _surf.road = false; _surf.lat = 0; _surf.s = 0;
+    return _surf;
+  }
   const base = baseGroundHeight(x, z);
   const hit = roadQuery(x, z, refY, roadHalf());
   if (hit && hit.h >= base - 0.1) {
@@ -735,7 +773,7 @@ const WATER_Y = 0.14;
 const pond = { x: -47, z: 61, r: 27 };
 let waterMat: THREE.MeshLambertMaterial | null = null;
 const inPond = (x: number, z: number) =>
-  Math.hypot(x - pond.x, z - pond.z) < pond.r;
+  !garage && Math.hypot(x - pond.x, z - pond.z) < pond.r;
 
 // Road ribbon mesh + skirts + low guardrails + support pillars, all
 // generated from the same samples collision uses, so what you see is
@@ -1039,6 +1077,202 @@ function resetProps() {
   }
   renderer.shadowMap.needsUpdate = true;
 }
+
+// --- garage visuals + panel ------------------------------------------------
+// A circular treadmill pad at spawn: the tile texture scrolls opposite
+// the car's velocity (frame()), so speed/drift read without the car
+// leaving center. Ring + pillars + overhead light ring make it a place,
+// target guide lines show the drift angle you're aiming for, and a
+// water disc swaps in for the water station. Arena + props hide while
+// the garage is open; sky/sun stay.
+const garageGroup = new THREE.Group();
+garageGroup.visible = false;
+scene.add(garageGroup);
+const garagePadTex = tiles.clone();
+garagePadTex.wrapS = garagePadTex.wrapT = THREE.RepeatWrapping;
+garagePadTex.repeat.set(52 / TILE, 52 / TILE);
+garagePadTex.needsUpdate = true;
+let garageWater: THREE.Mesh;
+let garageGuideL: THREE.Group, garageGuideR: THREE.Group;
+let garageGuideMat: THREE.MeshBasicMaterial;
+{
+  const cx = GARAGE_CENTER.x, cz = GARAGE_CENTER.z;
+  const pad = new THREE.Mesh(new THREE.CircleGeometry(26, 64),
+    new THREE.MeshLambertMaterial({ map: garagePadTex, color: 0xdfe6f2 }));
+  pad.rotation.x = -Math.PI / 2;
+  pad.position.set(cx, 0.02, cz);
+  pad.receiveShadow = true;
+  garageGroup.add(pad);
+  const ringMat = new THREE.MeshLambertMaterial({ color: 0x23232e });
+  const ring = new THREE.Mesh(new THREE.TorusGeometry(26, 0.55, 10, 72), ringMat);
+  ring.rotation.x = Math.PI / 2;
+  ring.position.set(cx, 0.25, cz);
+  ring.castShadow = ring.receiveShadow = true;
+  garageGroup.add(ring);
+  const inner = new THREE.Mesh(new THREE.TorusGeometry(13, 0.14, 8, 64),
+    new THREE.MeshBasicMaterial({ color: 0xe63b2e }));
+  inner.rotation.x = Math.PI / 2;
+  inner.position.set(cx, 0.06, cz);
+  garageGroup.add(inner);
+  // Edge markers so rotation of the car against the pad reads clearly.
+  const markerMat = new THREE.MeshLambertMaterial({ color: 0xffd23c });
+  for (let i = 0; i < 12; i++) {
+    const a = (i / 12) * Math.PI * 2;
+    const m = new THREE.Mesh(new THREE.BoxGeometry(1.4, 0.5, 3.2), markerMat);
+    m.position.set(cx + Math.sin(a) * 24.4, 0.25, cz + Math.cos(a) * 24.4);
+    m.rotation.y = a;
+    m.castShadow = true;
+    garageGroup.add(m);
+  }
+  // Pillars + overhead light ring: a test cell, not a void.
+  const pillarMat = new THREE.MeshLambertMaterial({ color: 0x39415e });
+  for (let i = 0; i < 8; i++) {
+    const a = (i / 8) * Math.PI * 2 + Math.PI / 8;
+    const pil = new THREE.Mesh(new THREE.BoxGeometry(2.2, 17, 2.2), pillarMat);
+    pil.position.set(cx + Math.sin(a) * 36, 8.5, cz + Math.cos(a) * 36);
+    pil.rotation.y = a;
+    pil.castShadow = pil.receiveShadow = true;
+    garageGroup.add(pil);
+  }
+  const lightRing = new THREE.Mesh(new THREE.TorusGeometry(30, 0.35, 8, 72),
+    new THREE.MeshBasicMaterial({ color: 0xfff2c0 }));
+  lightRing.rotation.x = Math.PI / 2;
+  lightRing.position.set(cx, 16.5, cz);
+  garageGroup.add(lightRing);
+  // Water station surface.
+  garageWater = new THREE.Mesh(new THREE.CircleGeometry(25, 64),
+    new THREE.MeshLambertMaterial({ color: 0x2a7fe0, transparent: true, opacity: 0.82, emissive: 0x0a2a55 }));
+  garageWater.rotation.x = -Math.PI / 2;
+  garageWater.position.set(cx, WATER_Y, cz);
+  garageWater.visible = false;
+  garageGroup.add(garageWater);
+  // Drift target guides: two lines from the car at +/- target angle from
+  // the velocity direction (rotated every frame in frame()). Nose on a
+  // line = holding the target. Amber normally, green in the zone.
+  garageGuideMat = new THREE.MeshBasicMaterial({ color: 0xffb02e, transparent: true, opacity: 0.9 });
+  const makeGuide = () => {
+    const g = new THREE.Group();
+    const line = new THREE.Mesh(new THREE.BoxGeometry(0.35, 0.08, 21), garageGuideMat);
+    line.position.set(0, 0.09, 12.5);
+    g.add(line);
+    g.position.set(cx, 0, cz);
+    garageGroup.add(g);
+    return g;
+  };
+  garageGuideL = makeGuide();
+  garageGuideR = makeGuide();
+}
+
+// Garage panel: station buttons + live readout, top-left under the HUD.
+// Plain labels, active station highlighted, nothing hidden behind menus.
+const garagePanel = document.createElement("div");
+garagePanel.id = "garage";
+garagePanel.className = "hidden";
+const garageReadout = document.createElement("div");
+garageReadout.className = "garage-readout";
+const garageStationBtns = new Map<GarageStation, HTMLButtonElement>();
+{
+  const title = document.createElement("div");
+  title.className = "garage-title";
+  title.textContent = "Garage — omni-treadmill test pad";
+  const btnRow = document.createElement("div");
+  btnRow.className = "garage-btns";
+  const stations: [GarageStation, string][] = [
+    ["drift", "1 Drift"], ["jump", "2 Jump / flip"],
+    ["spin", "3 Spin"], ["water", "4 Water skip"],
+  ];
+  for (const [id, label] of stations) {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.textContent = label;
+    b.onclick = () => setGarageStation(id);
+    garageStationBtns.set(id, b);
+    btnRow.appendChild(b);
+  }
+  const targetRow = document.createElement("div");
+  targetRow.className = "garage-btns";
+  const targetLab = document.createElement("span");
+  targetLab.textContent = "Target angle:";
+  targetRow.appendChild(targetLab);
+  for (const deg of [30, 45, 60, 90]) {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.textContent = `${deg}°`;
+    b.dataset.deg = String(deg);
+    b.onclick = () => { garageTarget = deg; garageHold = 0; renderGaragePanel(); };
+    targetRow.appendChild(b);
+  }
+  targetRow.id = "garage-targets";
+  const hint = document.createElement("div");
+  hint.className = "garage-hint";
+  hint.textContent = "W/S held speed · 1-4 stations · G back to the bowl · sliders still live";
+  garagePanel.append(title, btnRow, targetRow, garageReadout, hint);
+  document.body.appendChild(garagePanel);
+}
+function renderGaragePanel() {
+  garagePanel.classList.toggle("hidden", !garage);
+  for (const [id, b] of garageStationBtns)
+    b.classList.toggle("active", id === garageStation);
+  const targets = document.getElementById("garage-targets");
+  if (targets) {
+    targets.style.display = garageStation === "drift" ? "" : "none";
+    targets.querySelectorAll("button").forEach((b) =>
+      b.classList.toggle("active", Number(b.dataset.deg) === garageTarget));
+  }
+  garageWater.visible = garage && garageStation === "water";
+  const guides = garage && garageStation === "drift";
+  garageGuideL.visible = garageGuideR.visible = guides;
+}
+function setGarageStation(id: GarageStation) {
+  garageStation = id;
+  garageHold = 0; garageSpinCum = 0;
+  garageAirPeak = 0; garagePitchCum = 0; garageRollCum = 0;
+  // Start each station already set up: constant-speed stations rolling
+  // at their held speed, jump station parked ready to launch.
+  pos.set(GARAGE_CENTER.x, 0, GARAGE_CENTER.z);
+  yaw = 0; yawVel = 0; pitch = roll = 0; pitchVel = rollVel = 0;
+  overturned = false; slideLatch = false; sinkAmt = 0; skipping = false;
+  grounded = true; airTime = 0;
+  if (id === "drift") garageSpeed = 40;
+  if (id === "spin") garageSpeed = 45;
+  if (id === "water") garageSpeed = tune.waterSkip + 8;
+  vel.set(0, 0, id === "jump" ? 0 : garageSpeed);
+  camDistState = -1; // reframe chase cam on the pad
+  renderGaragePanel();
+  renderer.shadowMap.needsUpdate = true;
+}
+function toggleGarage() {
+  if (!garage) {
+    garageSaved = {
+      x: pos.x, y: pos.y, z: pos.z, vx: vel.x, vy: vel.y, vz: vel.z,
+      yaw, pitch, roll, overturned,
+    };
+    garage = true;
+    if (arenaGroup) arenaGroup.visible = false;
+    for (const pr of props) pr.mesh.visible = false;
+    garageGroup.visible = true;
+    setGarageStation(garageStation);
+  } else {
+    garage = false;
+    if (arenaGroup) arenaGroup.visible = true;
+    for (const pr of props) pr.mesh.visible = true;
+    garageGroup.visible = false;
+    if (garageSaved) {
+      pos.set(garageSaved.x, garageSaved.y, garageSaved.z);
+      vel.set(garageSaved.vx, garageSaved.vy, garageSaved.vz);
+      yaw = garageSaved.yaw; pitch = garageSaved.pitch; roll = garageSaved.roll;
+      overturned = garageSaved.overturned;
+      yawVel = pitchVel = rollVel = 0;
+      grounded = pos.y <= groundHeight(pos.x, pos.z, pos.y) + 0.05;
+      garageSaved = null;
+    }
+    sinkAmt = 0; skipping = false;
+    camDistState = -1;
+    renderGaragePanel();
+    renderer.shadowMap.needsUpdate = true;
+  }
+}
+
 const _pv = new THREE.Vector3(), _pq = new THREE.Quaternion(), _pe = new THREE.Euler();
 function updateProps(dt: number) {
   let anyMoving = false;
@@ -1497,12 +1731,21 @@ addEventListener("keydown", (e) => {
   if (e.code === "KeyU") toggleUnit();
   if (e.code === "KeyC" && !e.repeat &&
       !(e.target instanceof HTMLInputElement && e.target.type === "text")) cycleView();
+  const typing = e.target instanceof HTMLInputElement && e.target.type === "text";
+  if (e.code === "KeyG" && !e.repeat && !typing) toggleGarage();
+  if (garage && !typing) {
+    const stations: Record<string, GarageStation> = {
+      Digit1: "drift", Digit2: "jump", Digit3: "spin", Digit4: "water",
+    };
+    if (stations[e.code]) setGarageStation(stations[e.code]);
+  }
   keys.add(e.code);
 });
 addEventListener("keyup", (e) => keys.delete(e.code));
 const down = (...codes: string[]) => codes.some((c) => keys.has(c));
 
 function reset() {
+  if (garage) { setGarageStation(garageStation); return; }
   pos.set(0, 0, -12); vel.set(0, 0, 0);
   yaw = yawVel = pitch = roll = pitchVel = rollVel = 0;
   overturned = false;
@@ -1955,9 +2198,10 @@ function stepInner(dt: number) {
   // strong, body settles into the water). Fast enough = planing hops,
   // handled where the car meets the surface below.
   const pondHere = inPond(pos.x, pos.z);
-  const sinkTarget = pondHere && grounded && speed < tune.waterSkip ? 1 : 0;
+  const inWater = pondHere || (garage && garageStation === "water");
+  const sinkTarget = inWater && grounded && speed < tune.waterSkip ? 1 : 0;
   sinkAmt += (sinkTarget - sinkAmt) * Math.min(1, 3 * dt);
-  if (pondHere && grounded && speed < tune.waterSkip) {
+  if (inWater && grounded && speed < tune.waterSkip) {
     vel.x *= Math.exp(-0.85 * dt); vel.z *= Math.exp(-0.85 * dt);
   }
   if (grounded && overturned) {
@@ -1979,7 +2223,7 @@ function stepInner(dt: number) {
     // nothing to push against, so throttle does ~nothing and gravity
     // wins. Momentum is untouched — that's what carries you up the wall.
     const engineNow = tune.engine * curveMul("engine", speedFrac) * authority
-      * (pondHere && speed < tune.waterSkip ? 0.4 : 1);
+      * (inWater && speed < tune.waterSkip ? 0.4 : 1);
     if (throttle > 0 && fSpeed < tune.topSpeed)
       vel.addScaledVector(fwd, engineNow * tune.accel * curveMul("accel", speedFrac) * dt);
     if (throttle < 0) vel.addScaledVector(fwd, (fSpeed > 1 ? -engineNow * 1.4 : -engineNow * 0.55) * dt);
@@ -2008,6 +2252,23 @@ function stepInner(dt: number) {
     yawVel += (targetYawVel - yawVel) * (1 - Math.exp(-tune.weight * curveMul("weight", speedFrac) * dt));
     yaw += yawVel * dt;
 
+    // Garage constant-speed stations: speed magnitude is held for you
+    // (direction still comes from grip/steering above), so drift angle
+    // is the only variable. W/S raises/lowers the held speed instead of
+    // throttling — that's how the water station crosses the skip line.
+    if (garage && garageStation !== "jump") {
+      garageSpeed = THREE.MathUtils.clamp(garageSpeed + throttle * 22 * dt, 5, tune.topSpeed);
+      const spNow = Math.hypot(vel.x, vel.z);
+      if (spNow > 0.1) {
+        // Set magnitude directly: a blended chase sags below target
+        // because grip keeps eating sideways speed at big drift angles.
+        vel.x *= garageSpeed / spNow; vel.z *= garageSpeed / spNow;
+      } else {
+        vel.x = Math.sin(yaw) * garageSpeed;
+        vel.z = Math.cos(yaw) * garageSpeed;
+      }
+    }
+
     // Slope physics: gravity pulls along the surface (slows you up the
     // bowl wall, speeds you back down), and velocity is constrained to
     // the surface tangent — so riding up the wall rotates your velocity
@@ -2018,7 +2279,7 @@ function stepInner(dt: number) {
     // Planing: grounded in the pond at skip speed = the surface throws
     // you into a hop. Each landing back on the water bounces again
     // (below) until speed bleeds under the threshold and you sink.
-    if (pondHere && speed >= tune.waterSkip && !overturned) {
+    if (inWater && speed >= tune.waterSkip && !overturned) {
       vel.y = 4 + speed * 0.06;
       grounded = false; airTime = 0; skipping = true;
       splash(pos.x, pos.z, 0.8);
@@ -2118,6 +2379,9 @@ function stepInner(dt: number) {
   const prevX = pos.x, prevZ = pos.z, prevY = pos.y;
   const prevRamp = rampHeightAt(pos.x, pos.z);
   pos.addScaledVector(vel, dt);
+  // Omni-treadmill: velocity is real, position isn't — the car stays
+  // centered and the pad texture scrolls under it (frame()).
+  if (garage) { pos.x = GARAGE_CENTER.x; pos.z = GARAGE_CENTER.z; }
   // Guardrails: low rails on the elevated road. Grounded only — jump
   // them to leave. Soft wall: clamp the lateral offset, kill the
   // outward velocity, keep the along-road speed so you slide along the
@@ -2141,7 +2405,7 @@ function stepInner(dt: number) {
   }
   // Road pillars / tower column: simple circle push-out while under the
   // deck, so the concrete is solid from the bowl floor too.
-  for (const pillar of roadPillars) {
+  for (const pillar of garage ? [] : roadPillars) {
     if (pos.y > pillar.top - 1.5) continue;
     const dx = pos.x - pillar.x, dz = pos.z - pillar.z;
     const d = Math.hypot(dx, dz), minD = pillar.r + 1.6;
@@ -2173,7 +2437,7 @@ function stepInner(dt: number) {
       sinkAmt = Math.max(sinkAmt, 0.7);
     }
   }
-  if (!inPond(pos.x, pos.z)) skipping = false;
+  if (!inPond(pos.x, pos.z) && !(garage && garageStation === "water")) skipping = false;
   // Ramp backs/sides are cliffs, not slopes: don't teleport up them.
   if (wasGrounded && !jumped && rampHeightAt(pos.x, pos.z) - prevRamp > 1.2) {
     pos.x = prevX; pos.z = prevZ;
@@ -2340,6 +2604,9 @@ const _upAxis = new THREE.Vector3(0, 1, 0);
   sinkAmt, skipping, inPond: inPond(pos.x, pos.z),
   pond: { ...pond },
   onRoad, roadS, roadLat, roadLength, roadTopY,
+  garage, garageStation, garageSpeed, garageTarget,
+  garageHold, garageBestHold, garageSpinCum,
+  driftDeg: THREE.MathUtils.radToDeg(driftAngle),
 });
 (window as unknown as { __teleport: (x: number, z: number, y: number) => void }).__teleport =
   (x, z, y) => { pos.set(x, groundHeight(x, z), z); vel.set(0, 0, 0); yaw = y; yawVel = 0; pitch = roll = 0; overturned = false; slideLatch = false; grounded = true; };
@@ -2367,6 +2634,21 @@ const _upAxis = new THREE.Vector3(0, 1, 0);
     onRoad = true; roadS = sm.s; roadLat = 0;
   };
 (window as unknown as { __view: () => string }).__view = () => graphics.view;
+(window as unknown as {
+  __garage: (station?: GarageStation, speed?: number, target?: number) => void;
+}).__garage = (station, speed, target) => {
+  if (!garage) toggleGarage();
+  if (station) setGarageStation(station);
+  if (speed !== undefined) {
+    garageSpeed = speed;
+    const sp = Math.hypot(vel.x, vel.z);
+    if (sp > 0.1) { vel.x *= speed / sp; vel.z *= speed / sp; }
+    else vel.set(Math.sin(yaw) * speed, 0, Math.cos(yaw) * speed);
+  }
+  if (target !== undefined) { garageTarget = target; renderGaragePanel(); }
+};
+(window as unknown as { __garageOff: () => void }).__garageOff =
+  () => { if (garage) toggleGarage(); };
 (window as unknown as { __camPitch: () => number }).__camPitch = () => {
   const d = camera.getWorldDirection(new THREE.Vector3());
   return THREE.MathUtils.radToDeg(Math.asin(-d.y)); // degrees looking down
@@ -2375,8 +2657,60 @@ const _upAxis = new THREE.Vector3(0, 1, 0);
 function frame() {
   requestAnimationFrame(frame);
   const dt = Math.min(clock.getDelta(), 1 / 30);
+  const prevYaw = yaw, prevPitch = pitch, prevRoll = roll;
+  const wasGroundedFrame = grounded, prevAirTime = airTime;
   step(dt);
-  updateProps(dt);
+  if (!garage) updateProps(dt);
+  if (garage) {
+    // Treadmill ground scrolls opposite velocity; car never leaves center.
+    garagePadTex.offset.x += (vel.x * dt) / TILE;
+    garagePadTex.offset.y -= (vel.z * dt) / TILE;
+    const dYaw = Math.atan2(Math.sin(yaw - prevYaw), Math.cos(yaw - prevYaw));
+    if (garageStation === "spin" && down("ShiftLeft", "ShiftRight"))
+      garageSpinCum += Math.abs(dYaw);
+    if (wasGroundedFrame && !grounded) {
+      garageAirPeak = pos.y; garagePitchCum = 0; garageRollCum = 0;
+    }
+    if (!grounded) {
+      garageAirPeak = Math.max(garageAirPeak, pos.y);
+      garagePitchCum += Math.abs(pitch - prevPitch);
+      garageRollCum += Math.abs(roll - prevRoll);
+    }
+    if (!wasGroundedFrame && grounded && prevAirTime > 0.15)
+      garageLastLanding = overturned ? "overturned — R to flip" : "landed on wheels";
+    const driftDeg = THREE.MathUtils.radToDeg(driftAngle);
+    const inZone = garageStation === "drift" && grounded && !overturned
+      && down("ShiftLeft", "ShiftRight")
+      && Math.abs(driftDeg - garageTarget) <= 7;
+    garageHold = inZone ? garageHold + dt : 0;
+    garageBestHold = Math.max(garageBestHold, garageHold);
+    if (garageStation === "drift") {
+      const velHeading = Math.atan2(vel.x, vel.z);
+      const tRad = THREE.MathUtils.degToRad(garageTarget);
+      garageGuideL.rotation.y = velHeading + tRad;
+      garageGuideR.rotation.y = velHeading - tRad;
+      garageGuideMat.color.setHex(inZone ? 0x37e08b : 0xffb02e);
+    }
+    const spd = Math.hypot(vel.x, vel.z);
+    const conv = graphics.unit === "mph" ? 2.23694 : 3.6;
+    const unit = graphics.unit === "mph" ? "mph" : "km/h";
+    const held = `${Math.round(garageSpeed * conv)} ${unit}`;
+    const readout = garageStation === "drift"
+      ? `drift ${Math.round(driftDeg)}° · target ${garageTarget}° (±7°)${inZone ? " · IN ZONE" : ""}\n` +
+        `hold ${garageHold.toFixed(1)}s · best ${garageBestHold.toFixed(1)}s\n` +
+        `held speed ${held} (W/S) · hold Shift + steer, nose on a guide line`
+      : garageStation === "jump"
+      ? `${grounded ? "grounded" : `air ${airTime.toFixed(2)}s`} · peak ${garageAirPeak.toFixed(1)}\n` +
+        `rotation pitch ${(garagePitchCum / (Math.PI * 2)).toFixed(2)} flips · roll ${(garageRollCum / (Math.PI * 2)).toFixed(2)}\n` +
+        `last landing: ${garageLastLanding}\nSpace jump · Q/E roll · R/F flip · Shift+A/D air spin`
+      : garageStation === "spin"
+      ? `spins ${(garageSpinCum / (Math.PI * 2)).toFixed(2)} · drift ${Math.round(driftDeg)}°\n` +
+        `held speed ${held} (W/S) · hold Shift + steer and don't let go`
+      : `speed ${Math.round(spd * conv)} ${unit} · skip needs ${Math.round(tune.waterSkip * conv)} ${unit}\n` +
+        `${skipping ? "skipping!" : spd < tune.waterSkip ? "sinking — W to speed up past the line" : "planing…"}\n` +
+        `held speed ${held} (W/S crosses the threshold)`;
+    if (readout !== garageReadout.textContent) garageReadout.textContent = readout;
+  }
   // Tire smoke off the rear wheels while drifting (rate by drift angle).
   if (grounded && !overturned && tune.smoke > 0) {
     const spNow = Math.hypot(vel.x, vel.z);
@@ -2434,7 +2768,9 @@ function frame() {
   }
   // Anchor heading follows the car with lag, so in a spin the anchor (and
   // camera) stay put while the car rotates inside the frame.
-  const yawErr = Math.atan2(Math.sin(yaw - camYaw), Math.cos(yaw - camYaw));
+  const camHeading = garage && garageStation !== "jump" && speed > 3
+    ? Math.atan2(vel.x, vel.z) : yaw;
+  const yawErr = Math.atan2(Math.sin(camHeading - camYaw), Math.cos(camHeading - camYaw));
   camYaw += yawErr * damp(3.6);
   camDistState += (desiredDist - camDistState) * damp(0.45);
   camHeightState += (desiredHeight - camHeightState) * damp(0.9);
@@ -2561,7 +2897,7 @@ function frame() {
     slopeAuthority(slopeAngle(groundNormal(pos.x, pos.z, pos.y))) < 0.5);
   const waterText = skipping && inPond(pos.x, pos.z) ? " · skipping!"
     : sinkAmt > 0.4 ? " · sunk — too slow to skip, crawl out or T" : "";
-  const statsText = `${fps} fps · ${graphics.view} cam (C) · drift ${Math.round(THREE.MathUtils.radToDeg(driftAngle))}°${grounded ? "" : " · air"}${onRoad ? " · road" : ""}${waterText}${sliding ? " · sliding — too steep to drive" : ""}${overturned ? " · overturned — R to flip" : ""}`;
+  const statsText = `${fps} fps · ${graphics.view} cam (C)${garage ? ` · GARAGE ${garageStation} (G exit)` : ""} · drift ${Math.round(THREE.MathUtils.radToDeg(driftAngle))}°${grounded ? "" : " · air"}${onRoad ? " · road" : ""}${waterText}${sliding ? " · sliding — too steep to drive" : ""}${overturned ? " · overturned — R to flip" : ""}`;
   if (statsText !== lastStats) { lastStats = statsText; stats.textContent = statsText; }
   const speedShown = Math.round(speed * (graphics.unit === "mph" ? 2.23694 : 3.6));
   if (speedShown !== lastSpeed) { lastSpeed = speedShown; speedEl.textContent = String(speedShown); }

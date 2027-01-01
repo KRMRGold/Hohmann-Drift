@@ -2,7 +2,7 @@
 
 A car game about not stopping the drift. Drift into a turn and keep going — into a spin, out the other side, still moving. Heavy car, redline energy.
 
-Right now it's a movement prototype: one boxy muscle car, a big bowl arena with sloped walls you can ride up and launch off (land back in), working ramps, a pond you can skip across at speed (slow = you sink), cones and blocks you can actually hit and send flying, tire smoke and wind lines, and a panel of sliders, car shape included — nose length first. The sliders are the point — tweak how it feels, hit Copy JSON, paste it back (or Download JSON for a file). Every slider has a plain description under it and a ↺ reset, and most driving settings have a ∿ curve graph (acceleration vs speed, steering vs speed, jump hang time, camera vs speed...) where the curve multiplies the slider.
+Right now it's a movement prototype: one boxy muscle car, a big white-tiled bowl arena under a sky with a movable sun (Sky section: direction + height sliders, low sun = sunset with long shadows) with sloped walls you can ride up and launch off (land back in), working ramps, a pond you can skip across at speed (slow = you sink), cones and blocks you can actually hit and send flying, tire smoke and wind lines, and a panel of sliders, car shape included — nose length first. The sliders are the point — tweak how it feels, hit Copy JSON, paste it back (or Download JSON for a file). Every slider has a plain description under it and a ↺ reset, and most driving settings have a ∿ curve graph (acceleration vs speed, steering vs speed, jump hang time, camera vs speed...) where the curve multiplies the slider.
 
 ## Play it
 
@@ -25,7 +25,8 @@ npm run dev
 - R / F — front flip / backflip in the air
 - R — flip back upright when overturned (landing on the roof doesn't auto-reset)
 - T — reset
-- Tab — hide the sliders. Panel sections (Setups, Car shape, Driving, Arena, Camera, Graphics) fold away with their ▾ arrows and remember how you left them
+- U — mph / km/h (or click the speedometer)
+- Tab — hide the sliders. Panel sections (Setups, Car shape, Driving, Arena, Camera, Sky, Graphics) fold away with their ▾ arrows and remember how you left them
 
 No presets — make your own. **Make default** saves the current sliders and curves as your default (↺ on a slider and Reset all come back to it, and the game starts there on reload). **Setups** are named saves of the whole feel, like themes: dial something in, name it, save it, load it back later. Both live in your browser's local storage and ride along in the copied/downloaded JSON.
 

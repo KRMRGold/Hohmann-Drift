@@ -1,7 +1,7 @@
 import * as THREE from "three";
 import "./style.css";
 
-// hohmanndrift v0.9.0 — movement prototype.
+// hohmanndrift v0.10.0 — movement prototype.
 // The whole point: drift into a turn and keep going, into a spin, out the
 // other side still moving. Velocity, facing, grip and rotation are separate
 // dials on purpose — real tire physics fights that move, so we fake it.
@@ -16,6 +16,7 @@ type Tuning = {
   cabinPos: number; cabinSize: number; wheelSize: number;
   arenaSize: number; wallHeight: number; wallSteepness: number; rampHeight: number;
   waterSkip: number; smoke: number; windLines: number;
+  sunAzimuth: number; sunElevation: number;
 };
 // Camera defaults stay near-fixed: speed/spin pullback is a slow drift of
 // a unit or so, not a pump on every throttle or steering input.
@@ -38,11 +39,13 @@ const DEFAULTS: Tuning = {
   cabinPos: 0.45, cabinSize: 1.35, wheelSize: 1.3,
   // Bowl arena: flat radius, lip height, steepness (wall run = height /
   // steepness), ramp lip height. Arena sliders rebuild the bowl live.
-  // Alex maxed all four 2026-12-31, so these are the defaults and the
-  // slider ranges now go past them.
-  arenaSize: 180, wallHeight: 30, wallSteepness: 2.2, rampHeight: 8,
+  // Alex maxed all four 2026-12-31; 2027-01-01 everything spread out
+  // (arena 180 -> 240, props/ramps/pond pushed apart) for the speeds.
+  arenaSize: 240, wallHeight: 30, wallSteepness: 2.2, rampHeight: 8,
   // Water skip threshold (units/s, ~108 km/h), tire smoke, wind lines.
   waterSkip: 30, smoke: 1, windLines: 1,
+  // Movable sun, game-engine style: compass direction + height in the sky.
+  sunAzimuth: 35, sunElevation: 42,
 };
 const tune: Tuning = { ...DEFAULTS };
 
@@ -76,7 +79,8 @@ DEFAULT_CURVES.airSpin = [[0, 1], [0.9011017320409879, 0.31], [1, 1]];
 type SavedDefault = { tuning: Tuning; curves: Record<CurveKey, Pt[]> };
 // v2: Alex's 2027-01-01 handback supersedes the old saved default, so
 // the game actually starts at the values above. Setups are untouched.
-const DEFAULT_KEY = "hohmanndrift-default-v2";
+// v3: bigger spread-out arena + sun defaults supersede the old save.
+const DEFAULT_KEY = "hohmanndrift-default-v3";
 const cloneCurves = (src: Record<CurveKey, Pt[]>): Record<CurveKey, Pt[]> =>
   Object.fromEntries(
     (Object.keys(CURVE_X) as CurveKey[]).map((k) => [k, src[k].map((p) => [...p] as Pt)]),
@@ -191,7 +195,7 @@ const SLIDERS: SliderDef[] = [
   ["windLines", "Wind lines at speed", 0, 3, 0.1, "Speed lines rushing past. 0 = off."],
 ];
 const ARENA_SLIDERS: SliderDef[] = [
-  ["arenaSize", "Arena size (flat radius)", 60, 260, 5, "Radius of the flat bowl floor."],
+  ["arenaSize", "Arena size (flat radius)", 60, 340, 5, "Radius of the flat bowl floor."],
   ["wallHeight", "Bowl wall height", 6, 45, 1, "How tall the sloped bowl wall is."],
   ["wallSteepness", "Bowl wall steepness", 0.5, 3.2, 0.05, "Higher = wall climbs faster, more vert."],
   ["rampHeight", "Ramp height", 1, 12, 0.2, "How tall the ramps are."],
@@ -210,28 +214,45 @@ const CAMERA_SLIDERS: SliderDef[] = [
   ["camLookahead", "Camera lookahead (velocity)", 0, 0.6, 0.02, "Aims ahead of where you're moving. 0 = at the car."],
   ["camPitch", "Camera pitch (degrees down)", 0, 40, 0.5, "How far down the camera tilts."],
 ];
+const SKY_SLIDERS: SliderDef[] = [
+  ["sunAzimuth", "Sun direction (azimuth)", 0, 360, 1, "Compass direction the sun sits in. Shadows swing with it."],
+  ["sunElevation", "Sun height (elevation)", 2, 85, 1, "Low = long shadows and warm dusk light. High = noon."],
+];
 
 // --- scene ---------------------------------------------------------------
 // Graphics prefs live apart from tuning: they're about this machine, not
 // the car's feel. Render scale is the big FPS lever (fill rate) — capped
 // at 1.5 by default instead of 2, which is 44% fewer pixels on a retina /
 // scaled display for a barely-visible softness. Slider in Graphics.
-type Graphics = { renderScale: number; shadows: boolean };
+type Graphics = { renderScale: number; shadows: boolean; unit: "kmh" | "mph" };
 const GRAPHICS_KEY = "hohmanndrift-graphics-v1";
-const graphics: Graphics = { renderScale: Math.min(devicePixelRatio, 1.5), shadows: true };
+const graphics: Graphics = { renderScale: Math.min(devicePixelRatio, 1.5), shadows: true, unit: "kmh" };
 try {
   const saved = JSON.parse(localStorage.getItem(GRAPHICS_KEY) ?? "{}") as Partial<Graphics>;
   if (typeof saved.renderScale === "number" && saved.renderScale >= 0.5 && saved.renderScale <= 2)
     graphics.renderScale = saved.renderScale;
   if (typeof saved.shadows === "boolean") graphics.shadows = saved.shadows;
+  if (saved.unit === "mph" || saved.unit === "kmh") graphics.unit = saved.unit;
 } catch { /* defaults */ }
 const persistGraphics = () => {
   try { localStorage.setItem(GRAPHICS_KEY, JSON.stringify(graphics)); } catch { /* session only */ }
 };
+// mph / km/h: U key, clicking the speedometer, or the Graphics button.
+// Persisted with the other machine prefs. The inspector button re-renders
+// itself via renderUnit; this path just flips + persists + relabels HUD.
+let renderUnitBtn: (() => void) | null = null;
+function toggleUnit() {
+  graphics.unit = graphics.unit === "mph" ? "kmh" : "mph";
+  persistGraphics();
+  const el = document.getElementById("speed");
+  if (el) el.dataset.unit = graphics.unit === "mph" ? "mph" : "km/h";
+  renderUnitBtn?.();
+}
 const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: "high-performance" });
 renderer.setPixelRatio(graphics.renderScale);
 renderer.setSize(innerWidth, innerHeight);
 renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
 // The sun follows the car, which used to re-render the whole shadow map
 // every frame. Now it snaps to a 4-unit grid and the map only re-renders
 // when the snapped center moves (or the arena/car rebuilds).
@@ -240,18 +261,82 @@ renderer.shadowMap.needsUpdate = true;
 document.getElementById("app")!.appendChild(renderer.domElement);
 
 const scene = new THREE.Scene();
-scene.background = new THREE.Color(0x1a1e33);
-scene.fog = new THREE.Fog(0x1a1e33, 140, 520);
-const camera = new THREE.PerspectiveCamera(62, innerWidth / innerHeight, 0.1, 600);
+scene.fog = new THREE.Fog(0xcfe4f5, 260, 1100);
+const camera = new THREE.PerspectiveCamera(62, innerWidth / innerHeight, 0.1, 2400);
 
-scene.add(new THREE.HemisphereLight(0xbdd0ff, 0x2a2135, 1.1));
-const sun = new THREE.DirectionalLight(0xffd9b0, 2.2);
-sun.position.set(40, 60, -30);
+// --- sky + movable sun ---------------------------------------------------
+// Game-engine sky: a gradient dome shader with the sun disc + glow drawn
+// in, driven by azimuth/elevation sliders like Unity/Godot/Unreal. The
+// directional light, its color, hemisphere fill and fog all follow the
+// same two numbers, so dragging Sun height down to ~5 is a sunset with
+// long warm shadows, 85 is flat noon. One cheap shader, no texture.
+const skyUniforms = {
+  sunDir: { value: new THREE.Vector3(0, 1, 0) },
+  zenith: { value: new THREE.Color(0x3a7bd5) },
+  horizon: { value: new THREE.Color(0xcfe4f5) },
+  sunColor: { value: new THREE.Color(0xfff2d8) },
+};
+const sky = new THREE.Mesh(
+  new THREE.SphereGeometry(1100, 24, 12),
+  new THREE.ShaderMaterial({
+    side: THREE.BackSide, depthWrite: false, fog: false,
+    uniforms: skyUniforms,
+    vertexShader: `
+      varying vec3 vDir;
+      void main() {
+        vDir = normalize(position);
+        vec4 mv = modelViewMatrix * vec4(position, 1.0);
+        gl_Position = projectionMatrix * mv;
+      }`,
+    fragmentShader: `
+      varying vec3 vDir;
+      uniform vec3 sunDir, zenith, horizon, sunColor;
+      void main() {
+        float h = clamp(vDir.y, -0.08, 1.0);
+        vec3 col = mix(horizon, zenith, pow(max(h, 0.0), 0.55));
+        float d = dot(normalize(vDir), sunDir);
+        col += sunColor * pow(max(d, 0.0), 350.0) * 1.6;  // disc
+        col += sunColor * pow(max(d, 0.0), 18.0) * 0.28;  // glow
+        gl_FragColor = vec4(col, 1.0);
+      }`,
+  }),
+);
+sky.frustumCulled = false;
+scene.add(sky);
+const hemi = new THREE.HemisphereLight(0xbdd8ff, 0xe8e4da, 1.05);
+scene.add(hemi);
+const sun = new THREE.DirectionalLight(0xfff2d8, 2.4);
 sun.castShadow = graphics.shadows;
-sun.shadow.mapSize.set(1024, 1024);
-sun.shadow.camera.left = sun.shadow.camera.bottom = -60;
-sun.shadow.camera.right = sun.shadow.camera.top = 60;
+sun.shadow.mapSize.set(2048, 2048); // white tiles show every shadow texel
+sun.shadow.camera.left = sun.shadow.camera.bottom = -50;
+sun.shadow.camera.right = sun.shadow.camera.top = 50;
+sun.shadow.camera.far = 420;
+sun.shadow.bias = -0.0002;
+sun.shadow.normalBias = 0.6; // kills stripe acne on the white tiles/ramps
 scene.add(sun, sun.target);
+// Unit vector pointing from the ground toward the sun.
+const sunDirection = () => {
+  const az = THREE.MathUtils.degToRad(tune.sunAzimuth);
+  const el = THREE.MathUtils.degToRad(tune.sunElevation);
+  return new THREE.Vector3(
+    Math.sin(az) * Math.cos(el), Math.sin(el), -Math.cos(az) * Math.cos(el));
+};
+const _c1 = new THREE.Color(), _c2 = new THREE.Color();
+function updateSky() {
+  const dir = sunDirection();
+  skyUniforms.sunDir.value.copy(dir);
+  // Warm + dim near the horizon, white-blue at noon. t: 0 dusk -> 1 noon.
+  const t = THREE.MathUtils.clamp((tune.sunElevation - 2) / 38, 0, 1);
+  skyUniforms.zenith.value.copy(_c1.set(0x2e4a7a)).lerp(_c2.set(0x3a7bd5), t);
+  skyUniforms.horizon.value.copy(_c1.set(0xeaa26e)).lerp(_c2.set(0xcfe4f5), t);
+  skyUniforms.sunColor.value.copy(_c1.set(0xff9a3c)).lerp(_c2.set(0xfff2d8), t);
+  sun.color.copy(skyUniforms.sunColor.value);
+  sun.intensity = 1.4 + 1.2 * t;
+  hemi.intensity = 0.75 + 0.4 * t;
+  (scene.fog as THREE.Fog).color.copy(skyUniforms.horizon.value);
+  lastSunCx = NaN; // force the frame loop to re-place the light
+  renderer.shadowMap.needsUpdate = true;
+}
 
 // --- bowl arena ----------------------------------------------------------
 // Heightfield ground, no physics engine: one height function drives the
@@ -283,21 +368,26 @@ function bowlHeight(x: number, z: number): number {
 // shape the geometry so the steep part is somewhere you launch from,
 // not somewhere you park.
 type RampDef = { x: number; z: number; dx: number; dz: number; length: number; width: number; scale: number };
+// Spread far apart (2027-01-01: everything was too close for the speeds
+// involved) and scaled by arena size, so shrinking the bowl pulls the
+// ramps in with it instead of leaving them up the wall.
 const RAMPS: RampDef[] = [
-  { x: 18, z: -2, dx: 0, dz: 1, length: 11, width: 8, scale: 1 },
-  { x: -38, z: 34, dx: -1, dz: 0, length: 13, width: 9, scale: 1.4 },
-  { x: 44, z: -48, dx: 0, dz: -1, length: 12, width: 8, scale: 1.2 },
+  { x: 36, z: -6, dx: 0, dz: 1, length: 17, width: 13, scale: 1 },
+  { x: -78, z: 68, dx: -1, dz: 0, length: 20, width: 15, scale: 1.4 },
+  { x: 88, z: -96, dx: 0, dz: -1, length: 18, width: 13, scale: 1.2 },
 ];
+const arenaScale = () => THREE.MathUtils.clamp(tune.arenaSize / 240, 0.45, 1.4);
 const rampLength = (r: RampDef) =>
-  r.length * THREE.MathUtils.clamp(tune.rampHeight / 3.2, 1, 1.9);
+  r.length * arenaScale() * THREE.MathUtils.clamp(tune.rampHeight / 3.2, 1, 1.9);
 function rampHeightAt(x: number, z: number): number {
   let h = 0;
+  const as = arenaScale();
   for (const r of RAMPS) {
-    const px = x - r.x, pz = z - r.z;
+    const px = x - r.x * as, pz = z - r.z * as;
     const len = rampLength(r);
     const u = px * r.dx + pz * r.dz;          // along the ramp, 0..length
     const v = -px * r.dz + pz * r.dx;         // across it
-    if (u > 0 && u < len && Math.abs(v) < r.width / 2)
+    if (u > 0 && u < len && Math.abs(v) < (r.width * as) / 2)
       h = Math.max(h, tune.rampHeight * r.scale * Math.pow(u / len, 1.35));
   }
   return h;
@@ -346,10 +436,34 @@ function applySlopeGravity(n: THREE.Vector3, dt: number) {
   vel.addScaledVector(n, -vel.dot(n));
 }
 
-// Distant apron so the bowl doesn't float in void.
+// Big tiled white play area, Metal Gear Rising rest-area style: one
+// procedural canvas tile (white, pale grout) repeated over the whole
+// ground via world-space UVs, so tiles stay the same size up the bowl
+// wall and out across the apron. The grid is the speed cue now.
+const TILE = 8; // world units per tile
+function tileTexture(): THREE.CanvasTexture {
+  const c = document.createElement("canvas");
+  c.width = c.height = 128;
+  const g = c.getContext("2d")!;
+  g.fillStyle = "#f4f4f2"; g.fillRect(0, 0, 128, 128);
+  g.fillStyle = "#ececea"; g.fillRect(64, 0, 64, 64); g.fillRect(0, 64, 64, 64);
+  g.strokeStyle = "#b9bcc2"; g.lineWidth = 3;
+  g.strokeRect(0, 0, 128, 128);
+  g.beginPath(); g.moveTo(64, 0); g.lineTo(64, 128); g.moveTo(0, 64); g.lineTo(128, 64); g.stroke();
+  const tex = new THREE.CanvasTexture(c);
+  tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
+  tex.anisotropy = 4;
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+const tiles = tileTexture();
+// Distant apron so the bowl doesn't float in void — same tiles, bigger.
+const apronTex = tiles.clone();
+apronTex.repeat.set(2400 / TILE, 2400 / TILE);
+apronTex.needsUpdate = true;
 const apron = new THREE.Mesh(
-  new THREE.PlaneGeometry(1400, 1400),
-  new THREE.MeshLambertMaterial({ color: 0x1d2242 }),
+  new THREE.PlaneGeometry(2400, 2400),
+  new THREE.MeshLambertMaterial({ map: apronTex, color: 0xdfe3ea }),
 );
 apron.rotation.x = -Math.PI / 2;
 apron.position.y = -0.08;
@@ -385,9 +499,11 @@ function buildArena() {
   // Bowl mesh: polar grid so vertices follow the wall profile cleanly.
   // Vertex-color bands every 10 units + a red lip band read as speed cues.
   const rings = 72, spokes = 96;
-  const posArr: number[] = [], colArr: number[] = [], idx: number[] = [];
-  const cFloor = new THREE.Color(0x2e3460), cBand = new THREE.Color(0x39406e),
-    cWall = new THREE.Color(0x5a3d7a), cLip = new THREE.Color(0xe63b2e);
+  const posArr: number[] = [], colArr: number[] = [], uvArr: number[] = [], idx: number[] = [];
+  // Vertex colors multiply the white tile texture: floor stays white,
+  // wall tints pale blue-grey so the slope reads, lip keeps its red band.
+  const cFloor = new THREE.Color(0xffffff), cBand = new THREE.Color(0xf2f4f8),
+    cWall = new THREE.Color(0xc9d4e6), cLip = new THREE.Color(0xe63b2e);
   for (let i = 0; i <= rings; i++) {
     // Denser rings on the wall where the profile bends.
     const t = i / rings;
@@ -396,9 +512,10 @@ function buildArena() {
       const a = (j / spokes) * Math.PI * 2;
       const x = Math.cos(a) * r, z = Math.sin(a) * r;
       posArr.push(x, bowlHeight(x, z), z);
+      uvArr.push(x / TILE, z / TILE); // world-space: tiles same size everywhere
       const c = r > R + W - 1.2 && r < R + W + 1.2 ? cLip
         : r > R ? cWall
-        : Math.floor(r / 10) % 2 ? cBand : cFloor;
+        : Math.floor(r / 40) % 2 ? cBand : cFloor;
       colArr.push(c.r, c.g, c.b);
     }
   }
@@ -409,39 +526,28 @@ function buildArena() {
   const bowlGeo = new THREE.BufferGeometry();
   bowlGeo.setAttribute("position", new THREE.Float32BufferAttribute(posArr, 3));
   bowlGeo.setAttribute("color", new THREE.Float32BufferAttribute(colArr, 3));
+  bowlGeo.setAttribute("uv", new THREE.Float32BufferAttribute(uvArr, 2));
   bowlGeo.setIndex(idx);
   bowlGeo.computeVertexNormals();
   const bowl = new THREE.Mesh(bowlGeo,
-    new THREE.MeshLambertMaterial({ vertexColors: true }));
+    new THREE.MeshLambertMaterial({ vertexColors: true, map: tiles }));
   bowl.receiveShadow = true;
   arenaGroup.add(bowl);
 
-  // Surface rings every 20 units (and up the wall) — speed cues that
-  // follow the heightfield, replacing the old flat grid.
-  const ringPts: number[] = [];
-  for (let rr = 20; rr < R + W; rr += 20) {
-    for (let j = 0; j < 96; j++) {
-      const a0 = (j / 96) * Math.PI * 2, a1 = ((j + 1) / 96) * Math.PI * 2;
-      ringPts.push(Math.cos(a0) * rr, bowlHeight(Math.cos(a0) * rr, Math.sin(a0) * rr) + 0.04, Math.sin(a0) * rr,
-                   Math.cos(a1) * rr, bowlHeight(Math.cos(a1) * rr, Math.sin(a1) * rr) + 0.04, Math.sin(a1) * rr);
-    }
-  }
-  const ringGeo = new THREE.BufferGeometry();
-  ringGeo.setAttribute("position", new THREE.Float32BufferAttribute(ringPts, 3));
-  const ringsLine = new THREE.LineSegments(ringGeo,
-    new THREE.LineBasicMaterial({ color: 0x7a86c8, transparent: true, opacity: 0.5 }));
-  arenaGroup.add(ringsLine);
+  // (Old surface rings removed: the tile grid is the speed cue now.)
 
   // Ramp meshes from the same profile the heightfield uses.
-  const rampMat = new THREE.MeshLambertMaterial({ color: 0x8a2be2, side: THREE.DoubleSide });
+  const rampMat = new THREE.MeshLambertMaterial({ color: 0x9a7fe0, side: THREE.DoubleSide });
+  const as = arenaScale();
   for (const r of RAMPS) {
     const len = rampLength(r);
+    const rx = r.x * as, rz = r.z * as, rw = r.width * as;
     const segs = 14, rp: number[] = [], ri: number[] = [];
     for (let i = 0; i <= segs; i++) {
       const u = (i / segs) * len;
       const h = tune.rampHeight * r.scale * Math.pow(u / len, 1.35);
-      for (const v of [-r.width / 2, r.width / 2])
-        rp.push(r.x + r.dx * u - r.dz * v, h, r.z + r.dz * u + r.dx * v);
+      for (const v of [-rw / 2, rw / 2])
+        rp.push(rx + r.dx * u - r.dz * v, h, rz + r.dz * u + r.dx * v);
     }
     for (let i = 0; i < segs; i++) {
       const a = i * 2;
@@ -451,9 +557,9 @@ function buildArena() {
     const lipH = tune.rampHeight * r.scale;
     const base = rp.length / 3;
     const corner = (u: number, v: number, y: number) =>
-      [r.x + r.dx * u - r.dz * v, y, r.z + r.dz * u + r.dx * v] as const;
-    rp.push(...corner(len, -r.width / 2, lipH), ...corner(len, r.width / 2, lipH),
-            ...corner(len, -r.width / 2, 0), ...corner(len, r.width / 2, 0));
+      [rx + r.dx * u - r.dz * v, y, rz + r.dz * u + r.dx * v] as const;
+    rp.push(...corner(len, -rw / 2, lipH), ...corner(len, rw / 2, lipH),
+            ...corner(len, -rw / 2, 0), ...corner(len, rw / 2, 0));
     ri.push(base, base + 2, base + 1, base + 2, base + 3, base + 1);
     const geo = new THREE.BufferGeometry();
     geo.setAttribute("position", new THREE.Float32BufferAttribute(rp, 3));
@@ -464,7 +570,7 @@ function buildArena() {
     arenaGroup.add(mesh);
   }
   // Pond: deep disc under a translucent surface + a pale rim ring.
-  pond.r = THREE.MathUtils.clamp(R * 0.14, 14, 28);
+  pond.r = THREE.MathUtils.clamp(R * 0.15, 16, 42);
   pond.x = R * 0.36; pond.z = R * 0.38; // east side: south approach is clear of ramps
   const deep = new THREE.Mesh(new THREE.CircleGeometry(pond.r, 48),
     new THREE.MeshLambertMaterial({ color: 0x123a6e }));
@@ -506,15 +612,15 @@ const props: Prop[] = [];
   const coneGeo = new THREE.ConeGeometry(0.45, 1.1, 12);
   for (let i = 0; i < 14; i++) {
     const cone = new THREE.Mesh(coneGeo, coneMat);
-    cone.position.set((i % 2 ? 6 : -6), 0.55, 25 + i * 6);
+    cone.position.set((i % 2 ? 11 : -11), 0.55, 45 + i * 13);
     cone.castShadow = true;
     scene.add(cone);
     props.push({ mesh: cone, vel: new THREE.Vector3(), angVel: new THREE.Vector3(),
       radius: 0.55, rest: 0.4, mass: 1, kind: "cone",
       home: cone.position.clone(), cool: 0, wasInPond: false });
   }
-  const blockMat = new THREE.MeshLambertMaterial({ color: 0x4a548c });
-  for (const [x, z, sz] of [[-28, 40, 6], [30, 70, 8], [-35, -30, 7], [26, -45, 5], [-60, -60, 9], [86, 6, 7]] as const) {
+  const blockMat = new THREE.MeshLambertMaterial({ color: 0x8b95ad });
+  for (const [x, z, sz] of [[-55, 80, 7], [58, 140, 9], [-70, -62, 8], [52, -88, 6], [-125, -125, 11], [150, 14, 8], [-150, 40, 8], [20, 185, 10]] as const) {
     const b = new THREE.Mesh(new THREE.BoxGeometry(sz, sz, sz), blockMat);
     b.position.set(x, sz / 2, z);
     b.castShadow = b.receiveShadow = true;
@@ -814,6 +920,7 @@ addEventListener("keydown", (e) => {
   // is still the front flip (held, in step()). Keydown, not held, so holding
   // R through a bad landing doesn't instantly undo the overturn.
   if (e.code === "KeyR" && grounded && overturned) flipUpright();
+  if (e.code === "KeyU") toggleUnit();
   keys.add(e.code);
 });
 addEventListener("keyup", (e) => keys.delete(e.code));
@@ -873,10 +980,12 @@ function queueRebuild(which: "car" | "arena") {
 
 // --- inspector -----------------------------------------------------------
 const inspector = document.getElementById("inspector")!;
+const speedEl = document.getElementById("speed")!;
+let lastSpeed = -1;
 const outputs = new Map<keyof Tuning, HTMLOutputElement>();
 const inputs = new Map<keyof Tuning, HTMLInputElement>();
 function refreshSliders() {
-  for (const [key] of [...SHAPE_SLIDERS, ...SLIDERS, ...ARENA_SLIDERS, ...CAMERA_SLIDERS]) {
+  for (const [key] of [...SHAPE_SLIDERS, ...SLIDERS, ...ARENA_SLIDERS, ...CAMERA_SLIDERS, ...SKY_SLIDERS]) {
     inputs.get(key)!.value = String(tune[key]);
     outputs.get(key)!.textContent = tune[key].toFixed(2).replace(/\.?0+$/, "");
   }
@@ -1003,7 +1112,7 @@ function refreshSliders() {
     Object.assign(tune, savedDefault.tuning);
     for (const k of Object.keys(CURVE_X) as CurveKey[])
       curves[k] = savedDefault.curves[k].map((p) => [...p] as Pt);
-    buildCar(); buildArena(); refreshSliders(); drawCurve();
+    buildCar(); buildArena(); updateSky(); refreshSliders(); drawCurve();
   };
   inspector.append(makeDefault, resetAll);
 
@@ -1019,7 +1128,7 @@ function refreshSliders() {
     Object.assign(tune, snap.tuning);
     for (const k of Object.keys(CURVE_X) as CurveKey[])
       curves[k] = snap.curves[k].map((p) => [...p] as Pt);
-    buildCar(); buildArena(); refreshSliders(); drawCurve();
+    buildCar(); buildArena(); updateSky(); refreshSliders(); drawCurve();
   };
   const renderSetups = () => {
     setupList.replaceChildren();
@@ -1085,6 +1194,7 @@ function refreshSliders() {
       // coalesce to at most one rebuild per frame.
       if (list === SHAPE_SLIDERS) queueRebuild("car");
       if (list === ARENA_SLIDERS) queueRebuild("arena");
+      if (list === SKY_SLIDERS) updateSky();
       refreshSliders();
     };
     const resetBtn = document.createElement("button");
@@ -1096,6 +1206,7 @@ function refreshSliders() {
         curves[key as CurveKey] = savedDefault.curves[key as CurveKey].map((p) => [...p] as Pt);
       if (list === SHAPE_SLIDERS) buildCar();
       if (list === ARENA_SLIDERS) buildArena();
+      if (list === SKY_SLIDERS) updateSky();
       refreshSliders(); drawCurve();
     };
     row.append(lab, input, resetBtn);
@@ -1124,6 +1235,7 @@ function refreshSliders() {
   addSliders(SLIDERS, "Driving", "driving", true);
   addSliders(ARENA_SLIDERS, "Arena — bowl + ramps", "arena", false);
   addSliders(CAMERA_SLIDERS, "Camera", "camera", false);
+  addSliders(SKY_SLIDERS, "Sky — sun", "sky", false);
   {
     const body = makeSection("graphics", "Graphics — FPS", false);
     const row = document.createElement("div");
@@ -1167,7 +1279,23 @@ function refreshSliders() {
       persistGraphics();
     };
     shadowRow.append(shadowBox, document.createTextNode(" Shadows"));
-    body.append(row, gfxDesc, shadowRow);
+    const unitBtn = document.createElement("button");
+    const renderUnit = () => {
+      unitBtn.textContent = `Speed: ${graphics.unit === "mph" ? "mph" : "km/h"} (click to switch)`;
+      speedEl.dataset.unit = graphics.unit === "mph" ? "mph" : "km/h";
+      lastSpeed = -1; // force HUD redraw in the new unit
+    };
+    unitBtn.onclick = () => {
+      graphics.unit = graphics.unit === "mph" ? "kmh" : "mph";
+      persistGraphics(); renderUnit();
+    };
+    renderUnit();
+    renderUnitBtn = renderUnit;
+    speedEl.style.pointerEvents = "auto";
+    speedEl.style.cursor = "pointer";
+    speedEl.title = "Click (or press U) for mph / km/h";
+    speedEl.onclick = () => toggleUnit();
+    body.append(row, gfxDesc, shadowRow, unitBtn);
   }
   const settingsJson = () => JSON.stringify(
     { ...tune, curves, default: savedDefault, setups }, null, 2);
@@ -1533,11 +1661,10 @@ function stepInner(dt: number) {
 
 // --- loop ----------------------------------------------------------------
 const stats = document.getElementById("stats")!;
-const speedEl = document.getElementById("speed")!;
 const clock = new THREE.Clock();
 let fpsFrames = 0, fpsTime = 0, fps = 0;
 let lastSunCx = NaN, lastSunCz = NaN;
-let lastStats = "", lastSpeed = -1, smokeAcc = 0;
+let lastStats = "", smokeAcc = 0;
 const camTarget = new THREE.Vector3();
 // Spring chase camera state. An anchor point sits behind the car at the
 // desired distance/height; the camera is a spring chasing that anchor
@@ -1721,13 +1848,18 @@ function frame() {
   if (Math.abs(camera.fov - targetFov) > 0.05) { camera.fov += (targetFov - camera.fov) * damp(1.2); camera.updateProjectionMatrix(); }
   // Sun snaps to a 4-unit grid around the car; shadow map re-renders only
   // when the snapped center actually moves (see shadowMap.autoUpdate).
+  // Sun light rides the azimuth/elevation sliders, snapped to a 4-unit
+  // grid around the car; shadow map re-renders only when the snapped
+  // center moves or the sun itself was dragged (updateSky flags it).
   const sunCx = Math.round(pos.x / 4) * 4, sunCz = Math.round(pos.z / 4) * 4;
   if (sunCx !== lastSunCx || sunCz !== lastSunCz) {
     lastSunCx = sunCx; lastSunCz = sunCz;
-    sun.position.set(sunCx + 40, 60, sunCz - 30);
+    const sd = sunDirection();
+    sun.position.set(sunCx + sd.x * 180, Math.max(18, sd.y * 180), sunCz + sd.z * 180);
     sun.target.position.set(sunCx, 0, sunCz);
     renderer.shadowMap.needsUpdate = true;
   }
+  sky.position.copy(camera.position); // dome centered on the viewer
 
   fpsFrames++; fpsTime += dt;
   if (fpsTime >= 0.5) { fps = Math.round(fpsFrames / fpsTime); fpsFrames = 0; fpsTime = 0; }
@@ -1739,11 +1871,12 @@ function frame() {
     : sinkAmt > 0.4 ? " · sunk — too slow to skip, crawl out or T" : "";
   const statsText = `${fps} fps · drift ${Math.round(THREE.MathUtils.radToDeg(driftAngle))}°${grounded ? "" : " · air"}${waterText}${sliding ? " · sliding — too steep to drive" : ""}${overturned ? " · overturned — R to flip" : ""}`;
   if (statsText !== lastStats) { lastStats = statsText; stats.textContent = statsText; }
-  const speedKmh = Math.round(speed * 3.6);
-  if (speedKmh !== lastSpeed) { lastSpeed = speedKmh; speedEl.textContent = String(speedKmh); }
+  const speedShown = Math.round(speed * (graphics.unit === "mph" ? 2.23694 : 3.6));
+  if (speedShown !== lastSpeed) { lastSpeed = speedShown; speedEl.textContent = String(speedShown); }
   renderer.render(scene, camera);
 }
 camera.position.set(0, 5, -24);
+updateSky();
 frame();
 
 addEventListener("resize", () => {

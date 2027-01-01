@@ -1,7 +1,7 @@
 import * as THREE from "three";
 import "./style.css";
 
-// hohmanndrift v0.12.0 — movement prototype.
+// hohmanndrift v0.12.1 — movement prototype.
 // The whole point: drift into a turn and keep going, into a spin, out the
 // other side still moving. Velocity, facing, grip and rotation are separate
 // dials on purpose — real tire physics fights that move, so we fake it.
@@ -40,15 +40,16 @@ const DEFAULTS: Tuning = {
   cabinPos: 0.45, cabinSize: 1.3, wheelSize: 1.3,
   // Bowl arena: flat radius, lip height, steepness (wall run = height /
   // steepness), ramp lip height. Arena sliders rebuild the bowl live.
-  // Alex maxed all four 2026-12-31; 2027-01-01 everything spread out
-  // (arena 180 -> 240, props/ramps/pond pushed apart) for the speeds.
-  arenaSize: 240, wallHeight: 30, wallSteepness: 2.2, rampHeight: 8,
+  // Alex maxed arena/wall/ramp again 2027-01-01 at 340/45/12 with a
+  // gentler wall steepness 1 — those are the defaults now, ranges raised
+  // past them so the sliders have somewhere left to go.
+  arenaSize: 340, wallHeight: 45, wallSteepness: 1, rampHeight: 12,
   // Water skip threshold (units/s, ~108 km/h), tire smoke, wind lines.
   waterSkip: 30, smoke: 1, windLines: 1,
   // Movable sun, game-engine style: compass direction + height in the sky.
   sunAzimuth: 35, sunElevation: 42,
   // Spline road: width, auto-banking amount into turns, low guardrails.
-  roadWidth: 15, roadBank: 1, guardrails: 1,
+  roadWidth: 24, roadBank: 0.6, guardrails: 1,
 };
 const tune: Tuning = { ...DEFAULTS };
 
@@ -85,7 +86,8 @@ type SavedDefault = { tuning: Tuning; curves: Record<CurveKey, Pt[]> };
 // v3: bigger spread-out arena + sun defaults supersede the old save.
 // v4: closer/lower chase framing (car bigger on screen) supersedes it.
 // v5: wider/taller body handback (3.4/2, cabin 1.3) supersedes it.
-const DEFAULT_KEY = "hohmanndrift-default-v5";
+// v6: maxed arena/wall/ramp + wide road handback supersedes it.
+const DEFAULT_KEY = "hohmanndrift-default-v6";
 const cloneCurves = (src: Record<CurveKey, Pt[]>): Record<CurveKey, Pt[]> =>
   Object.fromEntries(
     (Object.keys(CURVE_X) as CurveKey[]).map((k) => [k, src[k].map((p) => [...p] as Pt)]),
@@ -200,10 +202,10 @@ const SLIDERS: SliderDef[] = [
   ["windLines", "Wind lines at speed", 0, 3, 0.1, "Speed lines rushing past. 0 = off."],
 ];
 const ARENA_SLIDERS: SliderDef[] = [
-  ["arenaSize", "Arena size (flat radius)", 60, 340, 5, "Radius of the flat bowl floor."],
-  ["wallHeight", "Bowl wall height", 6, 45, 1, "How tall the sloped bowl wall is."],
+  ["arenaSize", "Arena size (flat radius)", 60, 480, 5, "Radius of the flat bowl floor."],
+  ["wallHeight", "Bowl wall height", 6, 70, 1, "How tall the sloped bowl wall is."],
   ["wallSteepness", "Bowl wall steepness", 0.5, 3.2, 0.05, "Higher = wall climbs faster, more vert."],
-  ["rampHeight", "Ramp height", 1, 12, 0.2, "How tall the ramps are."],
+  ["rampHeight", "Ramp height", 1, 20, 0.2, "How tall the ramps are."],
   ["waterSkip", "Water skip speed", 12, 60, 1, "Speed needed to skip across the pond. Slower = you sink."],
 ];
 const CAMERA_SLIDERS: SliderDef[] = [
@@ -220,7 +222,7 @@ const CAMERA_SLIDERS: SliderDef[] = [
   ["camPitch", "Camera pitch (degrees down)", 0, 40, 0.5, "How far down the camera tilts."],
 ];
 const ROAD_SLIDERS: SliderDef[] = [
-  ["roadWidth", "Road width", 9, 24, 0.5, "How wide the spiral tower road is."],
+  ["roadWidth", "Road width", 9, 36, 0.5, "How wide the spiral tower road is."],
   ["roadBank", "Road banking into turns", 0, 2, 0.05, "How much the road tilts into its turns, Speed Racer style. 0 = flat."],
   ["guardrails", "Guardrails (0 = off)", 0, 1, 1, "Low rails on the elevated road. Jump them if you want off."],
 ];
@@ -396,9 +398,9 @@ const RAMPS: RampDef[] = [
   { x: -78, z: 68, dx: -1, dz: 0, length: 20, width: 15, scale: 1.4 },
   { x: 88, z: -96, dx: 0, dz: -1, length: 18, width: 13, scale: 1.2 },
 ];
-const arenaScale = () => THREE.MathUtils.clamp(tune.arenaSize / 240, 0.45, 1.4);
+const arenaScale = () => THREE.MathUtils.clamp(tune.arenaSize / 240, 0.45, 2);
 const rampLength = (r: RampDef) =>
-  r.length * arenaScale() * THREE.MathUtils.clamp(tune.rampHeight / 3.2, 1, 1.9);
+  r.length * arenaScale() * THREE.MathUtils.clamp(tune.rampHeight / 3.2, 1, 2.6);
 function rampHeightAt(x: number, z: number): number {
   let h = 0;
   const as = arenaScale();
@@ -956,7 +958,7 @@ function buildArena() {
   // Spline road: spiral tower + elevated tight turns (west/north side).
   buildRoadMesh(arenaGroup);
   // Pond: deep disc under a translucent surface + a pale rim ring.
-  pond.r = THREE.MathUtils.clamp(R * 0.15, 16, 42);
+  pond.r = THREE.MathUtils.clamp(R * 0.15, 16, 72);
   pond.x = R * 0.36; pond.z = R * 0.38; // east side: south approach is clear of ramps
   const deep = new THREE.Mesh(new THREE.CircleGeometry(pond.r, 48),
     new THREE.MeshLambertMaterial({ color: 0x123a6e }));

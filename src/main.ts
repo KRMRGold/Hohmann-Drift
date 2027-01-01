@@ -1,7 +1,7 @@
 import * as THREE from "three";
 import "./style.css";
 
-// hohmanndrift v0.11.1 — movement prototype.
+// hohmanndrift v0.11.2 — movement prototype.
 // The whole point: drift into a turn and keep going, into a spin, out the
 // other side still moving. Velocity, facing, grip and rotation are separate
 // dials on purpose — real tire physics fights that move, so we fake it.
@@ -1938,8 +1938,9 @@ function frame() {
     w.spin.rotation.x += wheelSpin;
     if (i < 2) w.pivot.rotation.y = steerInput * 0.42;
   });
+  // Negative: A (steerInput +1) must turn the wheel left on screen.
   if (steeringWheel) steeringWheel.rotation.z +=
-    (steerInput * 1.9 - steeringWheel.rotation.z) * Math.min(1, dt * 10);
+    (-steerInput * 1.9 - steeringWheel.rotation.z) * Math.min(1, dt * 10);
 
   // Spring chase cam: anchor behind the car, camera springs after it.
   const speed = Math.hypot(vel.x, vel.z);

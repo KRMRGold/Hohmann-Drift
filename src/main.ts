@@ -1,7 +1,7 @@
 import * as THREE from "three";
 import "./style.css";
 
-// hohmanndrift v0.10.0 — movement prototype.
+// hohmanndrift v0.11.0 — movement prototype.
 // The whole point: drift into a turn and keep going, into a spin, out the
 // other side still moving. Velocity, facing, grip and rotation are separate
 // dials on purpose — real tire physics fights that move, so we fake it.
@@ -21,10 +21,10 @@ type Tuning = {
 // Camera defaults stay near-fixed: speed/spin pullback is a slow drift of
 // a unit or so, not a pump on every throttle or steering input.
 const CAM = {
-  camSpeedZoom: 1, camMinDist: 8, camSpinPull: 1, camSmooth: 1,
+  camSpeedZoom: 1, camMinDist: 5.5, camSpinPull: 1, camSmooth: 1,
   // Spring chase: stiffness is the spring constant (omega = sqrt of it),
   // damping 1 = critically damped (fastest settle, no overshoot).
-  camSpring: 45, camDamping: 1, camLookahead: 0, camPitch: 17,
+  camSpring: 45, camDamping: 1, camLookahead: 0, camPitch: 12,
 };
 
 // Alex's handback 2027-01-01 — still feeling it out, not locked. These are
@@ -33,7 +33,7 @@ const CAM = {
 const DEFAULTS: Tuning = {
   engine: 60, accel: 1, topSpeed: 90, grip: 7, driftGrip: 0.5,
   steer: 2.15, driftTurn: 3.95, spin: 4.1, jump: 13.75,
-  airSpin: 8.5, airLevel: 3, landingForgive: 2, weight: 4, camDist: 11.5, camHeight: 6.8, fovKick: 0,
+  airSpin: 8.5, airLevel: 3, landingForgive: 2, weight: 4, camDist: 8.5, camHeight: 4.2, fovKick: 0,
   ...CAM,
   nose: 2.6, bodyLength: 4.95, bodyWidth: 2.8, bodyHeight: 1.8,
   cabinPos: 0.45, cabinSize: 1.35, wheelSize: 1.3,
@@ -80,7 +80,8 @@ type SavedDefault = { tuning: Tuning; curves: Record<CurveKey, Pt[]> };
 // v2: Alex's 2027-01-01 handback supersedes the old saved default, so
 // the game actually starts at the values above. Setups are untouched.
 // v3: bigger spread-out arena + sun defaults supersede the old save.
-const DEFAULT_KEY = "hohmanndrift-default-v3";
+// v4: closer/lower chase framing (car bigger on screen) supersedes it.
+const DEFAULT_KEY = "hohmanndrift-default-v4";
 const cloneCurves = (src: Record<CurveKey, Pt[]>): Record<CurveKey, Pt[]> =>
   Object.fromEntries(
     (Object.keys(CURVE_X) as CurveKey[]).map((k) => [k, src[k].map((p) => [...p] as Pt)]),
@@ -202,11 +203,11 @@ const ARENA_SLIDERS: SliderDef[] = [
   ["waterSkip", "Water skip speed", 12, 60, 1, "Speed needed to skip across the pond. Slower = you sink."],
 ];
 const CAMERA_SLIDERS: SliderDef[] = [
-  ["camDist", "Camera distance", 6, 20, 0.5, "How far behind the car the camera sits."],
-  ["camHeight", "Camera height", 2, 9, 0.1, "How high above the car the camera sits."],
+  ["camDist", "Camera distance (chase)", 4, 20, 0.5, "How far behind the car the chase camera sits. Lower = car bigger on screen."],
+  ["camHeight", "Camera height (chase)", 1.5, 9, 0.1, "How high above the car the chase camera sits. Lower = more Forza, less top-down."],
   ["fovKick", "FOV kick at speed", 0, 30, 1, "View widens at speed for sensation. 0 = off."],
   ["camSpeedZoom", "Camera speed zoom (max pullback)", 0, 12, 0.5, "Extra distance the camera eases out at speed."],
-  ["camMinDist", "Camera minimum distance", 4, 16, 0.5, "Closest the camera is allowed to get."],
+  ["camMinDist", "Camera minimum distance", 3, 16, 0.5, "Closest the camera is allowed to get."],
   ["camSpinPull", "Camera spin pullback", 0, 10, 0.5, "Extra distance while spinning, so you see it."],
   ["camSmooth", "Camera smoothing (higher = lazier)", 0.2, 3, 0.1, "How slowly camera changes happen."],
   ["camSpring", "Camera spring stiffness", 2, 140, 1, "How tightly the camera chases behind you."],
@@ -224,15 +225,18 @@ const SKY_SLIDERS: SliderDef[] = [
 // the car's feel. Render scale is the big FPS lever (fill rate) — capped
 // at 1.5 by default instead of 2, which is 44% fewer pixels on a retina /
 // scaled display for a barely-visible softness. Slider in Graphics.
-type Graphics = { renderScale: number; shadows: boolean; unit: "kmh" | "mph" };
+type CamView = "chase" | "hood" | "cockpit" | "bumper";
+type Graphics = { renderScale: number; shadows: boolean; unit: "kmh" | "mph"; view: CamView };
 const GRAPHICS_KEY = "hohmanndrift-graphics-v1";
-const graphics: Graphics = { renderScale: Math.min(devicePixelRatio, 1.5), shadows: true, unit: "kmh" };
+const graphics: Graphics = { renderScale: Math.min(devicePixelRatio, 1.5), shadows: true, unit: "kmh", view: "chase" };
 try {
   const saved = JSON.parse(localStorage.getItem(GRAPHICS_KEY) ?? "{}") as Partial<Graphics>;
   if (typeof saved.renderScale === "number" && saved.renderScale >= 0.5 && saved.renderScale <= 2)
     graphics.renderScale = saved.renderScale;
   if (typeof saved.shadows === "boolean") graphics.shadows = saved.shadows;
   if (saved.unit === "mph" || saved.unit === "kmh") graphics.unit = saved.unit;
+  if (saved.view === "chase" || saved.view === "hood" || saved.view === "cockpit" || saved.view === "bumper")
+    graphics.view = saved.view;
 } catch { /* defaults */ }
 const persistGraphics = () => {
   try { localStorage.setItem(GRAPHICS_KEY, JSON.stringify(graphics)); } catch { /* session only */ }
@@ -247,6 +251,13 @@ function toggleUnit() {
   const el = document.getElementById("speed");
   if (el) el.dataset.unit = graphics.unit === "mph" ? "mph" : "km/h";
   renderUnitBtn?.();
+}
+// Camera views: C cycles chase -> hood -> cockpit -> bumper, like Forza.
+// Persisted with the machine prefs so the game reopens where you left it.
+const CAM_VIEWS: CamView[] = ["chase", "hood", "cockpit", "bumper"];
+function cycleView() {
+  graphics.view = CAM_VIEWS[(CAM_VIEWS.indexOf(graphics.view) + 1) % CAM_VIEWS.length];
+  persistGraphics();
 }
 const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: "high-performance" });
 renderer.setPixelRatio(graphics.renderScale);
@@ -855,42 +866,212 @@ car.add(body);
 const wheels: { pivot: THREE.Group; spin: THREE.Group }[] = [];
 let wheelRadius = 0.42;
 
+let steeringWheel: THREE.Group | null = null;
+// Roof/headliner/windshield hide in cockpit view (like shipped games do —
+// otherwise the roof header eats the top of the frame at this FOV).
+let cockpitHide: THREE.Object3D[] = [];
+// Dimensions the in-car cameras need, refreshed on every rebuild.
+const carDims = { front: 5, topY: 1.3, cabinTop: 2.4 };
+
 // Rebuilt live from the shape sliders. Nose = extra length out front, so
 // dragging it stretches the hood (and front wheels) ahead of the cabin.
+// Layered procedural muscle car, Forza-ish read at chase distance: paint
+// with clearcoat, glasshouse, arches over detailed wheels, lights,
+// mirrors, spoiler, exhausts — and a real interior (dash, wheel, seats)
+// because the cockpit camera sits in it. Everything scales off the shape
+// sliders, so nose/body/cabin/wheel tweaks keep working.
 function buildCar() {
   for (const child of [...body.children]) {
     body.remove(child);
     child.traverse((o) => { if (o instanceof THREE.Mesh) { o.geometry.dispose(); (o.material as THREE.Material).dispose(); } });
   }
   wheels.length = 0;
+  steeringWheel = null;
+  cockpitHide = [];
   const half = tune.bodyLength / 2, front = half + tune.nose, W = tune.bodyWidth, H = tune.bodyHeight;
+  const total = tune.bodyLength + tune.nose, cs = tune.cabinSize;
   const topY = 0.28 + 0.55 * H;
-  body.add(box(W, 0.55 * H, tune.bodyLength + tune.nose, 0xb01e24, 0, 0.28 + 0.275 * H, tune.nose / 2));
-  body.add(box(W * 0.95, 0.4 * H, 1.5 + tune.nose, 0x8f161c, 0, topY + 0.08 * H, front - (1.5 + tune.nose) / 2)); // hood
-  body.add(box(0.7, 0.22, 0.9, 0x14141c, 0, topY + 0.36 * H, front - 0.8)); // scoop rides the nose
-  body.add(box(W * 0.85, 0.55 * tune.cabinSize, 1.9 * tune.cabinSize, 0x14141c, 0, topY + 0.24 * tune.cabinSize, tune.cabinPos));
-  body.add(box(0.5, 0.06, tune.bodyLength + tune.nose + 0.02, 0xf2f0ea, 0, topY + 0.02, tune.nose / 2)); // stripe
-  body.add(box(W + 0.05, 0.1, 0.45, 0x14141c, 0, topY + 0.34, -half + 0.05)); // spoiler
-  body.add(box(0.12, 0.4, 0.3, 0x14141c, -W * 0.4, topY + 0.1, -half + 0.05));
-  body.add(box(0.12, 0.4, 0.3, 0x14141c, W * 0.4, topY + 0.1, -half + 0.05));
-  body.add(box(0.42, 0.18, 0.06, 0xfff2c0, -W * 0.325, 0.62, front + 0.01, 0xffedb5)); // headlights
-  body.add(box(0.42, 0.18, 0.06, 0xfff2c0, W * 0.325, 0.62, front + 0.01, 0xffedb5));
-  body.add(box(W * 0.85, 0.16, 0.06, 0xff2222, 0, 0.66, -half - 0.01, 0xff2222)); // taillight
+  carDims.front = front; carDims.topY = topY; carDims.cabinTop = topY + 0.9 * cs;
+
+  const paint = new THREE.MeshPhysicalMaterial({ color: 0xb01e24, roughness: 0.32, metalness: 0.15, clearcoat: 0.8, clearcoatRoughness: 0.25 });
+  const paintDark = new THREE.MeshPhysicalMaterial({ color: 0x7e1218, roughness: 0.38, metalness: 0.15, clearcoat: 0.6 });
+  const black = new THREE.MeshStandardMaterial({ color: 0x14141c, roughness: 0.6, metalness: 0.3 });
+  const trim = new THREE.MeshStandardMaterial({ color: 0x23232e, roughness: 0.45, metalness: 0.5 });
+  const chrome = new THREE.MeshStandardMaterial({ color: 0xd8dce2, roughness: 0.18, metalness: 0.95 });
+  const glass = new THREE.MeshPhysicalMaterial({ color: 0x101c26, roughness: 0.08, metalness: 0.4, transparent: true, opacity: 0.55 });
+  const glassSide = new THREE.MeshPhysicalMaterial({ color: 0x101c26, roughness: 0.08, metalness: 0.4, transparent: true, opacity: 0.72 });
+  const interior = new THREE.MeshStandardMaterial({ color: 0x1c1c22, roughness: 0.85 });
+  const seatMat = new THREE.MeshStandardMaterial({ color: 0x2a1418, roughness: 0.9 });
+  const stripe = new THREE.MeshStandardMaterial({ color: 0xf2f0ea, roughness: 0.4, metalness: 0.1 });
+  const headMat = new THREE.MeshStandardMaterial({ color: 0xfff2c0, emissive: 0xffedb5, emissiveIntensity: 1.8, roughness: 0.2 });
+  const tailMat = new THREE.MeshStandardMaterial({ color: 0xff2222, emissive: 0xff2222, emissiveIntensity: 1.5, roughness: 0.25 });
+
+  const bx = (w: number, h: number, d: number, mat: THREE.Material,
+    x = 0, y = 0, z = 0, rx = 0, ry = 0, rz = 0) => {
+    const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), mat);
+    m.position.set(x, y, z); m.rotation.set(rx, ry, rz);
+    m.castShadow = true; body.add(m); return m;
+  };
+  const cyl = (r: number, len: number, mat: THREE.Material,
+    x = 0, y = 0, z = 0, rx = 0, ry = 0, rz = 0) => {
+    const m = new THREE.Mesh(new THREE.CylinderGeometry(r, r, len, 20), mat);
+    m.position.set(x, y, z); m.rotation.set(rx, ry, rz);
+    m.castShadow = true; body.add(m); return m;
+  };
+
+  // Main shell: lower body, rocker skirts, rear haunches, front fascia.
+  bx(W, 0.55 * H, total, paint, 0, 0.3 + 0.275 * H, tune.nose / 2);
+  bx(W + 0.08, 0.2, total * 0.86, black, 0, 0.36, tune.nose / 2); // side skirts / rocker
+  bx(W * 1.02, 0.42 * H, 1.7, paint, 0, topY - 0.12 * H, -half + 0.8); // rear haunches
+  bx(W * 0.98, 0.5 * H, 0.4, paint, 0, 0.34 + 0.25 * H, front - 0.18); // front fascia
+  bx(W * 0.6, 0.3 * H, 0.1, black, 0, 0.42 + 0.22 * H, front + 0.04); // grille
+  bx(W * 0.62, 0.05, 0.06, chrome, 0, 0.42 + 0.4 * H, front + 0.06); // grille bar
+  bx(W * 1.02, 0.16, 0.5, black, 0, 0.3, front - 0.05); // front bumper / splitter
+  bx(W * 0.96, 0.3 * H, 0.35, paintDark, 0, 0.36 + 0.15 * H, -half + 0.1); // rear valance
+  bx(W * 0.8, 0.14, 0.3, black, 0, 0.3, -half - 0.02); // diffuser
+  for (const fx of [-0.45, -0.15, 0.15, 0.45]) bx(0.05, 0.2, 0.34, trim, fx * W, 0.3, -half - 0.02);
+
+  // Hood slopes down to the nose; scoop with a dark mouth rides it.
+  const hoodLen = 1.6 + tune.nose;
+  bx(W * 0.92, 0.16, hoodLen, paint, 0, topY + 0.14 * H, front - hoodLen / 2 + 0.15, 0.055);
+  bx(0.72, 0.24, 1.0, paintDark, 0, topY + 0.3 * H, front - 0.95, 0.055);
+  bx(0.56, 0.15, 0.08, black, 0, topY + 0.3 * H, front - 0.44, 0.055); // scoop mouth
+  // Twin racing stripes: hood, roof, trunk.
+  for (const sx of [-0.17, 0.17]) {
+    bx(0.26, 0.04, hoodLen, stripe, sx, topY + 0.24 * H, front - hoodLen / 2 + 0.15, 0.055);
+    cockpitHide.push(bx(0.26, 0.04, 1.2 * cs, stripe, sx, topY + 0.9 * cs, tune.cabinPos - 0.18 * cs));
+    bx(0.26, 0.04, 1.5, stripe, sx, topY + 0.1 * H, -half + 0.75);
+  }
+  bx(W * 0.94, 0.14, 1.6, paint, 0, topY + 0.04 * H, -half + 0.8); // trunk deck
+
+  // Glasshouse: windshield, roof, rear glass, side glass, pillars.
+  const cabinY = topY + 0.45 * cs;
+  const shield = bx(W * 0.76, 0.85 * cs, 0.06, glass, 0, cabinY, tune.cabinPos + 0.72 * cs, -0.52);
+  shield.castShadow = false;
+  cockpitHide.push(shield);
+  cockpitHide.push(bx(W * 0.8, 0.13, 1.2 * cs, paint, 0, topY + 0.84 * cs, tune.cabinPos - 0.18 * cs)); // roof
+  cockpitHide.push(bx(W * 0.78, 0.04, 1.18 * cs, interior, 0, topY + 0.76 * cs, tune.cabinPos - 0.18 * cs)); // headliner
+  const rearGlass = bx(W * 0.74, 0.8 * cs, 0.06, glass, 0, cabinY, tune.cabinPos - 0.88 * cs, 0.58);
+  rearGlass.castShadow = false;
+  for (const side of [-1, 1]) {
+    const sg = bx(0.06, 0.52 * cs, 1.45 * cs, glassSide, side * W * 0.395, cabinY + 0.05 * cs, tune.cabinPos - 0.05);
+    sg.castShadow = false;
+    bx(0.09, 0.9 * cs, 0.09, paint, side * W * 0.39, cabinY, tune.cabinPos + 0.62 * cs, -0.52); // A pillar
+    bx(0.09, 0.62 * cs, 0.09, black, side * W * 0.4, cabinY, tune.cabinPos - 0.15 * cs); // B pillar
+    bx(0.1, 0.85 * cs, 0.1, paint, side * W * 0.39, cabinY, tune.cabinPos - 0.78 * cs, 0.58); // C pillar
+    // Mirrors on stalks.
+    bx(0.3, 0.06, 0.06, black, side * (W * 0.42 + 0.12), topY + 0.42 * cs, tune.cabinPos + 0.66 * cs);
+    bx(0.1, 0.24, 0.34, paint, side * (W * 0.42 + 0.3), topY + 0.48 * cs, tune.cabinPos + 0.66 * cs);
+    bx(0.04, 0.18, 0.28, chrome, side * (W * 0.42 + 0.36), topY + 0.48 * cs, tune.cabinPos + 0.66 * cs);
+    // Door shut lines + handle.
+    bx(0.03, 0.42 * H, 0.04, black, side * (W / 2 + 0.01), 0.55 + 0.2 * H, tune.cabinPos + 0.85 * cs);
+    bx(0.03, 0.42 * H, 0.04, black, side * (W / 2 + 0.01), 0.55 + 0.2 * H, tune.cabinPos - 0.95 * cs);
+    bx(0.04, 0.06, 0.34, chrome, side * (W / 2 + 0.02), topY - 0.08, tune.cabinPos - 0.7 * cs);
+  }
+  bx(0.08, 0.22, 0.4, paintDark, 0, topY + 0.98 * cs, tune.cabinPos - 0.62 * cs, 0.3); // shark fin
+
+  // Interior: dash, screen, wheel, console, seats — the cockpit view.
+  bx(W * 0.78, 0.3 * cs, 0.5, interior, 0, topY + 0.3 * cs, tune.cabinPos + 0.68 * cs); // dash
+  bx(W * 0.78, 0.08, 0.55, black, 0, topY + 0.47 * cs, tune.cabinPos + 0.66 * cs); // dash top pad
+  bx(0.42, 0.26, 0.05, new THREE.MeshStandardMaterial({ color: 0x0a1620, emissive: 0x1c5a7a, emissiveIntensity: 1.2 }),
+    0.28, topY + 0.46 * cs, tune.cabinPos + 0.52 * cs, -0.25); // center screen
+  for (const vx of [-0.55, 0.62]) bx(0.34, 0.1, 0.05, black, vx, topY + 0.34 * cs, tune.cabinPos + 0.44 * cs);
+  bx(0.4, 0.3, 1.1 * cs, interior, 0, topY + 0.02, tune.cabinPos - 0.1 * cs); // console
+  cyl(0.035, 0.3, chrome, 0, topY + 0.3, tune.cabinPos + 0.18 * cs, 0.3); // shifter
+  for (const side of [-1, 1]) {
+    const sx = side * W * 0.23;
+    bx(0.62, 0.16, 0.62, seatMat, sx, topY - 0.08, tune.cabinPos - 0.25 * cs); // seat base
+    bx(0.62, 0.85 * cs, 0.16, seatMat, sx, topY + 0.32 * cs, tune.cabinPos - 0.58 * cs, 0.22); // backrest
+    bx(0.4, 0.24, 0.14, seatMat, sx, topY + 0.78 * cs, tune.cabinPos - 0.68 * cs, 0.22); // headrest
+  }
+  // Steering wheel: tilt group -> spin group (steer input rotates spin).
+  const wheelTilt = new THREE.Group();
+  wheelTilt.position.set(-W * 0.23, topY + 0.42 * cs, tune.cabinPos + 0.42 * cs);
+  wheelTilt.rotation.x = -0.38;
+  const wheelSpinG = new THREE.Group();
+  const rim = new THREE.Mesh(new THREE.TorusGeometry(0.25 * cs, 0.04, 10, 28), interior);
+  rim.castShadow = true;
+  wheelSpinG.add(rim);
+  for (const a of [0, Math.PI * 2 / 3, Math.PI * 4 / 3]) {
+    const spoke = new THREE.Mesh(new THREE.BoxGeometry(0.46 * cs, 0.06, 0.05), trim);
+    spoke.rotation.z = a; wheelSpinG.add(spoke);
+  }
+  const hub = new THREE.Mesh(new THREE.CylinderGeometry(0.11, 0.11, 0.09, 16), black);
+  hub.rotation.x = Math.PI / 2; wheelSpinG.add(hub);
+  wheelTilt.add(wheelSpinG);
+  body.add(wheelTilt);
+  steeringWheel = wheelSpinG;
+  cyl(0.05, 0.45, black, -W * 0.23, topY + 0.36 * cs, tune.cabinPos + 0.58 * cs, Math.PI / 2 - 0.38); // column
+
+  // Spoiler: wing, endplates, uprights.
+  bx(W + 0.15, 0.09, 0.5, black, 0, topY + 0.52, -half + 0.02, 0.1);
+  for (const side of [-1, 1]) {
+    bx(0.06, 0.34, 0.55, black, side * (W / 2 + 0.05), topY + 0.42, -half + 0.02);
+    bx(0.12, 0.45, 0.28, trim, side * W * 0.36, topY + 0.24, -half + 0.08, 0.15);
+  }
+
+  // Lights: housings with round lamps up front, segmented bar at back.
+  for (const side of [-1, 1]) {
+    bx(0.62, 0.3, 0.1, black, side * W * 0.33, 0.55 + 0.28 * H, front + 0.03);
+    cyl(0.13, 0.08, headMat, side * W * 0.33 - 0.15, 0.55 + 0.28 * H, front + 0.08, Math.PI / 2);
+    cyl(0.1, 0.08, headMat, side * W * 0.33 + 0.16, 0.55 + 0.28 * H, front + 0.08, Math.PI / 2);
+    bx(0.6, 0.05, 0.05, headMat, side * W * 0.33, 0.72 + 0.28 * H, front + 0.07); // DRL strip
+    for (let i = 0; i < 3; i++)
+      bx(0.3, 0.16, 0.07, tailMat, side * (W * 0.18 + i * 0.36), 0.6 + 0.24 * H, -half - 0.03);
+    cyl(0.09, 0.35, chrome, side * W * 0.34, 0.34, -half - 0.12, Math.PI / 2); // exhaust
+    cyl(0.065, 0.36, black, side * W * 0.34, 0.34, -half - 0.13, Math.PI / 2);
+  }
+  bx(0.7, 0.36, 0.04, stripe, 0, 0.55, -half - 0.04); // plate
+
+  // Wheels with arches, rims, spokes, brake discs.
   wheelRadius = 0.42 * tune.wheelSize;
-  const wheelGeo = new THREE.CylinderGeometry(wheelRadius, wheelRadius, 0.36, 18);
-  const wheelMat = new THREE.MeshLambertMaterial({ color: 0x0c0c10 });
-  for (const [x, z] of [[-W / 2 + 0.05, front - 0.75], [W / 2 - 0.05, front - 0.75], [-W / 2 + 0.05, -half + 0.75], [W / 2 - 0.05, -half + 0.75]] as const) {
+  const tireMat = new THREE.MeshStandardMaterial({ color: 0x0c0c10, roughness: 0.95 });
+  const rimMat = new THREE.MeshStandardMaterial({ color: 0xb9bec8, roughness: 0.25, metalness: 0.9 });
+  const discMat = new THREE.MeshStandardMaterial({ color: 0x8a8f98, roughness: 0.35, metalness: 0.85 });
+  const wheelZ = [front - 0.85, -half + 0.85];
+  for (const [x, z] of [[-W / 2 + 0.02, wheelZ[0]], [W / 2 - 0.02, wheelZ[0]],
+                        [-W / 2 + 0.02, wheelZ[1]], [W / 2 - 0.02, wheelZ[1]]] as const) {
+    // Fender flare + dark arch lip over each wheel.
+    bx(0.24, 0.3 * H, wheelRadius * 2.5, paint, x + Math.sign(x) * 0.04, wheelRadius + 0.32 * H, z);
+    const arch = new THREE.Mesh(
+      new THREE.TorusGeometry(wheelRadius * 1.16, 0.09, 8, 22, Math.PI), black);
+    arch.position.set(x + Math.sign(x) * 0.16, wheelRadius, z);
+    arch.rotation.y = Math.PI / 2;
+    arch.castShadow = true;
+    body.add(arch);
+
     const pivot = new THREE.Group();
     pivot.position.set(x, wheelRadius, z);
     const spin = new THREE.Group();
-    const w = new THREE.Mesh(wheelGeo, wheelMat);
-    w.rotation.z = Math.PI / 2;
-    w.castShadow = true;
-    spin.add(w);
+    const tire = new THREE.Mesh(
+      new THREE.CylinderGeometry(wheelRadius, wheelRadius, 0.42, 26), tireMat);
+    tire.rotation.z = Math.PI / 2; tire.castShadow = true;
+    spin.add(tire);
+    const disc = new THREE.Mesh(
+      new THREE.CylinderGeometry(wheelRadius * 0.55, wheelRadius * 0.55, 0.44, 20), discMat);
+    disc.rotation.z = Math.PI / 2;
+    spin.add(disc);
+    const rimRing = new THREE.Mesh(
+      new THREE.TorusGeometry(wheelRadius * 0.66, 0.07, 8, 24), rimMat);
+    rimRing.rotation.y = Math.PI / 2;
+    rimRing.position.x = Math.sign(x) * 0.2;
+    spin.add(rimRing);
+    for (let i = 0; i < 5; i++) {
+      const spoke = new THREE.Mesh(
+        new THREE.BoxGeometry(0.1, wheelRadius * 1.3, 0.13), rimMat);
+      spoke.position.x = Math.sign(x) * 0.2;
+      spoke.rotation.x = (i / 5) * Math.PI;
+      spin.add(spoke);
+    }
+    const hubCap = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.11, 0.11, 0.46, 14), trim);
+    hubCap.rotation.z = Math.PI / 2;
+    spin.add(hubCap);
     pivot.add(spin);
     body.add(pivot);
     wheels.push({ pivot, spin });
   }
+  renderer.shadowMap.needsUpdate = true;
 }
 buildCar();
 scene.add(car);
@@ -921,6 +1102,8 @@ addEventListener("keydown", (e) => {
   // R through a bad landing doesn't instantly undo the overturn.
   if (e.code === "KeyR" && grounded && overturned) flipUpright();
   if (e.code === "KeyU") toggleUnit();
+  if (e.code === "KeyC" && !e.repeat &&
+      !(e.target instanceof HTMLInputElement && e.target.type === "text")) cycleView();
   keys.add(e.code);
 });
 addEventListener("keyup", (e) => keys.delete(e.code));
@@ -1682,6 +1865,9 @@ const camVel = new THREE.Vector3();
 const camAnchor = new THREE.Vector3();
 const camLookOffset = new THREE.Vector3();
 const camLookPoint = new THREE.Vector3();
+const _off = new THREE.Vector3(), _look = new THREE.Vector3();
+const _qYaw = new THREE.Quaternion(), _qBody = new THREE.Quaternion();
+const _upAxis = new THREE.Vector3(0, 1, 0);
 // Tiny hooks so headless tests can read camera distance/lag/framing.
 (window as unknown as { __camDist: () => number }).__camDist = () =>
   Math.hypot(camera.position.x - pos.x, camera.position.z - pos.z);
@@ -1706,6 +1892,7 @@ const camLookPoint = new THREE.Vector3();
     moved: Math.hypot(pr.mesh.position.x - pr.home.x, pr.mesh.position.z - pr.home.z) }));
 (window as unknown as { __launch: (vx: number, vz: number, vy?: number) => void }).__launch =
   (vx, vz, vy = 0) => { vel.set(vx, vy, vz); if (vy > 0) { grounded = false; airTime = 0; } };
+(window as unknown as { __view: () => string }).__view = () => graphics.view;
 (window as unknown as { __camPitch: () => number }).__camPitch = () => {
   const d = camera.getWorldDirection(new THREE.Vector3());
   return THREE.MathUtils.radToDeg(Math.asin(-d.y)); // degrees looking down
@@ -1744,10 +1931,13 @@ function frame() {
   car.rotation.y = yaw;
   body.rotation.set(pitch, 0, roll);
   const wheelSpin = vel.dot(fwd.set(Math.sin(yaw), 0, Math.cos(yaw))) * dt / wheelRadius;
+  const steerInput = (down("KeyA", "ArrowLeft") ? 1 : 0) - (down("KeyD", "ArrowRight") ? 1 : 0);
   wheels.forEach((w, i) => {
     w.spin.rotation.x += wheelSpin;
-    if (i < 2) w.pivot.rotation.y = ((down("KeyA", "ArrowLeft") ? 1 : 0) - (down("KeyD", "ArrowRight") ? 1 : 0)) * 0.42;
+    if (i < 2) w.pivot.rotation.y = steerInput * 0.42;
   });
+  if (steeringWheel) steeringWheel.rotation.z +=
+    (steerInput * 1.9 - steeringWheel.rotation.z) * Math.min(1, dt * 10);
 
   // Spring chase cam: anchor behind the car, camera springs after it.
   const speed = Math.hypot(vel.x, vel.z);
@@ -1844,8 +2034,35 @@ function frame() {
   camLookPoint.y = camera.position.y - Math.tan(pitchAngle) * lookHoriz;
   camera.up.set(0, 1, 0);
   camera.lookAt(camLookPoint);
-  const targetFov = 62 + tune.fovKick * curveMul("fovKick", camSpeedFrac) * camSpeedFrac;
+  const viewFov = graphics.view === "cockpit" ? 70 : graphics.view === "bumper" ? 68
+    : graphics.view === "hood" ? 66 : 62;
+  const targetFov = viewFov + tune.fovKick * curveMul("fovKick", camSpeedFrac) * camSpeedFrac;
   if (Math.abs(camera.fov - targetFov) > 0.05) { camera.fov += (targetFov - camera.fov) * damp(1.2); camera.updateProjectionMatrix(); }
+  // In-car views (hood / cockpit / bumper): bolted to the car, so they
+  // pitch and roll with it — barrel roll from the driver's seat included.
+  // The chase spring above keeps running underneath, so switching back
+  // to chase is seamless. Offsets are car-local (nose +z) and scale off
+  // the shape sliders via carDims, so a longer nose moves the bumper cam.
+  for (const o of cockpitHide) o.visible = graphics.view !== "cockpit";
+  if (graphics.view !== "chase") {
+    const cs2 = tune.cabinSize, W2 = tune.bodyWidth;
+    if (graphics.view === "cockpit") {
+      _off.set(-W2 * 0.23, carDims.topY + 0.72 * cs2, tune.cabinPos - 0.42 * cs2);
+      _look.set(-W2 * 0.23, carDims.topY + 0.5 * cs2, carDims.front + 10);
+    } else if (graphics.view === "hood") {
+      _off.set(0, carDims.topY + 0.95, tune.cabinPos + 0.8 * cs2);
+      _look.set(0, carDims.topY - 0.25, carDims.front + 8);
+    } else {
+      _off.set(0, 0.72, carDims.front + 0.3);
+      _look.set(0, 0.5, carDims.front + 12);
+    }
+    _qYaw.setFromAxisAngle(_upAxis, yaw);
+    _qBody.setFromEuler(new THREE.Euler(pitch, 0, roll));
+    const carQuat = _qYaw.multiply(_qBody);
+    camera.position.copy(pos).add(_off.applyQuaternion(carQuat));
+    camera.up.set(0, 1, 0).applyQuaternion(carQuat);
+    camera.lookAt(tmp.copy(pos).add(_look.applyQuaternion(carQuat)));
+  }
   // Sun snaps to a 4-unit grid around the car; shadow map re-renders only
   // when the snapped center actually moves (see shadowMap.autoUpdate).
   // Sun light rides the azimuth/elevation sliders, snapped to a 4-unit
@@ -1869,7 +2086,7 @@ function frame() {
     slopeAuthority(slopeAngle(groundNormal(pos.x, pos.z))) < 0.5);
   const waterText = skipping && inPond(pos.x, pos.z) ? " · skipping!"
     : sinkAmt > 0.4 ? " · sunk — too slow to skip, crawl out or T" : "";
-  const statsText = `${fps} fps · drift ${Math.round(THREE.MathUtils.radToDeg(driftAngle))}°${grounded ? "" : " · air"}${waterText}${sliding ? " · sliding — too steep to drive" : ""}${overturned ? " · overturned — R to flip" : ""}`;
+  const statsText = `${fps} fps · ${graphics.view} cam (C) · drift ${Math.round(THREE.MathUtils.radToDeg(driftAngle))}°${grounded ? "" : " · air"}${waterText}${sliding ? " · sliding — too steep to drive" : ""}${overturned ? " · overturned — R to flip" : ""}`;
   if (statsText !== lastStats) { lastStats = statsText; stats.textContent = statsText; }
   const speedShown = Math.round(speed * (graphics.unit === "mph" ? 2.23694 : 3.6));
   if (speedShown !== lastSpeed) { lastSpeed = speedShown; speedEl.textContent = String(speedShown); }

@@ -1,7 +1,7 @@
 import * as THREE from "three";
 import "./style.css";
 
-// hohmanndrift v0.12.4 — movement prototype.
+// hohmanndrift v0.12.5 — movement prototype.
 // The whole point: drift into a turn and keep going, into a spin, out the
 // other side still moving. Velocity, facing, grip and rotation are separate
 // dials on purpose — real tire physics fights that move, so we fake it.
@@ -33,7 +33,7 @@ const CAM = {
 // own sliders + curves in localStorage; ↺ and Reset all return to that.
 const DEFAULTS: Tuning = {
   engine: 73, accel: 1, topSpeed: 120, grip: 2.5, driftGrip: 0.2,
-  steer: 2.15, driftTurn: 3.95, spin: 3.2, jump: 16,
+  steer: 2.05, driftTurn: 3.5, spin: 3.2, jump: 16,
   airSpin: 8.5, airTurn: 1, airLevel: 3, landingForgive: 2, weight: 4, camDist: 8.5, camHeight: 4.2, fovKick: 0,
   ...CAM,
   nose: 2.6, bodyLength: 4.95, bodyWidth: 3.55, bodyHeight: 2,
@@ -47,9 +47,9 @@ const DEFAULTS: Tuning = {
   // Water skip threshold (units/s, ~108 km/h), tire smoke, wind lines.
   waterSkip: 30, smoke: 1.3, windLines: 1.2,
   // Movable sun, game-engine style: compass direction + height in the sky.
-  sunAzimuth: 35, sunElevation: 42,
+  sunAzimuth: 182, sunElevation: 25,
   // Spline road: width, auto-banking amount into turns, low guardrails.
-  roadWidth: 35, roadBank: 0.6, guardrails: 1,
+  roadWidth: 48, roadBank: 0.6, guardrails: 1,
 };
 const tune: Tuning = { ...DEFAULTS };
 
@@ -90,7 +90,9 @@ type SavedDefault = { tuning: Tuning; curves: Record<CurveKey, Pt[]> };
 // v7: driftGrip 1 / spin 3.2 / jump 16 / smoke 1.3 / wind 1.2 handback.
 // v8: engine 73 / top speed 120 / slidey grip / maxed arena handback.
 // v9: body width 3.55 / road width 35 handback supersedes it.
-const DEFAULT_KEY = "hohmanndrift-default-v9";
+// v10: steer 2.05 / driftTurn 3.5 / sun 182/25 / road width 48 (maxed,
+// range raised to 64) handback supersedes it.
+const DEFAULT_KEY = "hohmanndrift-default-v10";
 const cloneCurves = (src: Record<CurveKey, Pt[]>): Record<CurveKey, Pt[]> =>
   Object.fromEntries(
     (Object.keys(CURVE_X) as CurveKey[]).map((k) => [k, src[k].map((p) => [...p] as Pt)]),
@@ -226,7 +228,7 @@ const CAMERA_SLIDERS: SliderDef[] = [
   ["camPitch", "Camera pitch (degrees down)", 0, 40, 0.5, "How far down the camera tilts."],
 ];
 const ROAD_SLIDERS: SliderDef[] = [
-  ["roadWidth", "Road width", 9, 48, 0.5, "How wide the spiral tower road is."],
+  ["roadWidth", "Road width", 9, 64, 0.5, "How wide the spiral tower road is."],
   ["roadBank", "Road banking into turns", 0, 2, 0.05, "How much the road tilts into its turns, Speed Racer style. 0 = flat."],
   ["guardrails", "Guardrails (0 = off)", 0, 1, 1, "Low rails on the elevated road. Jump them if you want off."],
 ];

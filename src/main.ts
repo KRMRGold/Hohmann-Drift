@@ -1,7 +1,7 @@
 import * as THREE from "three";
 import "./style.css";
 
-// hohmanndrift v0.11.2 — movement prototype.
+// hohmanndrift v0.11.3 — movement prototype.
 // The whole point: drift into a turn and keep going, into a spin, out the
 // other side still moving. Velocity, facing, grip and rotation are separate
 // dials on purpose — real tire physics fights that move, so we fake it.
@@ -1801,8 +1801,11 @@ function stepInner(dt: number) {
       // slope, judge against world up instead: upright-ish = you land
       // and slide down; roof-down = overturned (and still slides).
       const sp = slopePitchRoll(pos.x, pos.z);
-      const off = (a: number) => Math.abs(((a + Math.PI) % (Math.PI * 2)) - Math.PI);
+      // norm wraps to ±π correctly for BOTH signs (JS % keeps the sign,
+      // so a bare ((a+π) % 2π) - π reads a completed -360° roll as
+      // ~344° off upright — every negative rotation landed "flipped").
       const norm = (a: number) => ((a + Math.PI) % (Math.PI * 2) + Math.PI * 2) % (Math.PI * 2) - Math.PI;
+      const off = (a: number) => Math.abs(norm(a));
       const steep = slopeAngle(groundNormal(pos.x, pos.z)) > SLOPE_DRIVE;
       // Landing forgiveness, part 2: the wheels-down window widens
       // with the slider (default 1: pitch ~80° off still counts, so a

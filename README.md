@@ -19,7 +19,7 @@ npm run dev
 ## Controls
 
 - WASD / arrows — drive
-- Shift — handbrake. Hold it and steer and the drift keeps rotating into a spin. Let go to catch grip facing the new way.
+- Shift — handbrake. Hold it and steer and the drift keeps rotating into a spin. Let go to catch grip facing the new way. In the air, Shift + A/D spins flat just as fast; A/D alone turns gently
 - Space — jump
 - Q / E — barrel roll left / right in the air
 - R / F — front flip / backflip in the air

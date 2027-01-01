@@ -1,7 +1,7 @@
 import * as THREE from "three";
 import "./style.css";
 
-// hohmanndrift v0.12.1 — movement prototype.
+// hohmanndrift v0.12.4 — movement prototype.
 // The whole point: drift into a turn and keep going, into a spin, out the
 // other side still moving. Velocity, facing, grip and rotation are separate
 // dials on purpose — real tire physics fights that move, so we fake it.
@@ -9,7 +9,7 @@ import "./style.css";
 type Tuning = {
   engine: number; accel: number; topSpeed: number; grip: number; driftGrip: number;
   steer: number; driftTurn: number; spin: number; jump: number;
-  airSpin: number; airLevel: number; landingForgive: number; weight: number; camDist: number; camHeight: number; fovKick: number;
+  airSpin: number; airTurn: number; airLevel: number; landingForgive: number; weight: number; camDist: number; camHeight: number; fovKick: number;
   camSpeedZoom: number; camMinDist: number; camSpinPull: number; camSmooth: number;
   camSpring: number; camDamping: number; camLookahead: number; camPitch: number;
   nose: number; bodyLength: number; bodyWidth: number; bodyHeight: number;
@@ -34,9 +34,9 @@ const CAM = {
 const DEFAULTS: Tuning = {
   engine: 73, accel: 1, topSpeed: 120, grip: 2.5, driftGrip: 0.2,
   steer: 2.15, driftTurn: 3.95, spin: 3.2, jump: 16,
-  airSpin: 8.5, airLevel: 3, landingForgive: 2, weight: 4, camDist: 8.5, camHeight: 4.2, fovKick: 0,
+  airSpin: 8.5, airTurn: 1, airLevel: 3, landingForgive: 2, weight: 4, camDist: 8.5, camHeight: 4.2, fovKick: 0,
   ...CAM,
-  nose: 2.6, bodyLength: 4.95, bodyWidth: 3.4, bodyHeight: 2,
+  nose: 2.6, bodyLength: 4.95, bodyWidth: 3.55, bodyHeight: 2,
   cabinPos: 0.45, cabinSize: 1.3, wheelSize: 1.3,
   // Bowl arena: flat radius, lip height, steepness (wall run = height /
   // steepness), ramp lip height. Arena sliders rebuild the bowl live.
@@ -49,7 +49,7 @@ const DEFAULTS: Tuning = {
   // Movable sun, game-engine style: compass direction + height in the sky.
   sunAzimuth: 35, sunElevation: 42,
   // Spline road: width, auto-banking amount into turns, low guardrails.
-  roadWidth: 24, roadBank: 0.6, guardrails: 1,
+  roadWidth: 35, roadBank: 0.6, guardrails: 1,
 };
 const tune: Tuning = { ...DEFAULTS };
 
@@ -88,7 +88,9 @@ type SavedDefault = { tuning: Tuning; curves: Record<CurveKey, Pt[]> };
 // v5: wider/taller body handback (3.4/2, cabin 1.3) supersedes it.
 // v6: maxed arena/wall/ramp + wide road handback supersedes it.
 // v7: driftGrip 1 / spin 3.2 / jump 16 / smoke 1.3 / wind 1.2 handback.
-const DEFAULT_KEY = "hohmanndrift-default-v8";
+// v8: engine 73 / top speed 120 / slidey grip / maxed arena handback.
+// v9: body width 3.55 / road width 35 handback supersedes it.
+const DEFAULT_KEY = "hohmanndrift-default-v9";
 const cloneCurves = (src: Record<CurveKey, Pt[]>): Record<CurveKey, Pt[]> =>
   Object.fromEntries(
     (Object.keys(CURVE_X) as CurveKey[]).map((k) => [k, src[k].map((p) => [...p] as Pt)]),
@@ -179,7 +181,7 @@ type SliderDef = [keyof Tuning, string, number, number, number, string];
 const SHAPE_SLIDERS: SliderDef[] = [
   ["nose", "Nose length", 0, 3.4, 0.05, "How far the hood stretches out front."],
   ["bodyLength", "Body length", 3.4, 6.4, 0.05, "Overall length of the car body."],
-  ["bodyWidth", "Body width", 1.4, 4.2, 0.05, "How wide the car is."],
+  ["bodyWidth", "Body width", 1.4, 4.8, 0.05, "How wide the car is."],
   ["bodyHeight", "Body height", 0.6, 2.4, 0.05, "How tall the body sits."],
   ["cabinPos", "Cabin position", -1.6, 0.9, 0.05, "Slides the cabin forward or back."],
   ["cabinSize", "Cabin size", 0.6, 1.6, 0.05, "How big the cabin is."],
@@ -191,11 +193,12 @@ const SLIDERS: SliderDef[] = [
   ["topSpeed", "Top speed", 15, 180, 1, "Fastest the car will go."],
   ["grip", "Grip", 1, 16, 0.1, "How hard tires hold the road normally."],
   ["driftGrip", "Grip while drifting", 0, 5, 0.1, "Tire hold while Shift-drifting. Low = slidey."],
-  ["steer", "Steering", 0.5, 3.5, 0.05, "How sharply it turns."],
-  ["driftTurn", "Drift rotation", 0.5, 5, 0.05, "How fast the car rotates in a drift."],
-  ["spin", "Spin continuation", 0, 5, 0.05, "Extra rotation past sideways — the full spin."],
+  ["steer", "Steering", 0.5, 3.5, 0.05, "How sharply it turns. In the air, A/D alone turns gently at this rate."],
+  ["driftTurn", "Drift rotation", 0.5, 5, 0.05, "How fast the car rotates in a drift — and Shift+A/D in the air."],
+  ["spin", "Spin continuation", 0, 5, 0.05, "Extra rotation past sideways — the full spin, ground or Shift+A/D in the air."],
   ["jump", "Jump", 3, 20, 0.25, "How hard Space launches you up."],
-  ["airSpin", "Air roll / flip speed", 1, 10, 0.1, "How fast Q/E/R/F rotate you in the air."],
+  ["airSpin", "Air roll / flip speed", 1, 10, 0.1, "How fast Q/E roll and R/F flip you in the air. Turning flat is A/D, below."],
+  ["airTurn", "Air turn spin (Shift+A/D)", 0, 3, 0.05, "Multiplier on Shift+A/D flat spin in the air. 1 = as fast as the ground drift-spin. A/D alone is gentle steering. 0 = no air spin."],
   ["airLevel", "Air leveling (wheels-down help)", 0, 6, 0.05, "Pulls the car wheels-down in the air. 0 = off."],
   ["landingForgive", "Landing forgiveness", 0, 4, 0.05, "How crooked a landing still counts as landed."],
   ["weight", "Weight (higher = heavier)", 0.5, 8, 0.1, "Heavier = slower to change direction."],
@@ -223,7 +226,7 @@ const CAMERA_SLIDERS: SliderDef[] = [
   ["camPitch", "Camera pitch (degrees down)", 0, 40, 0.5, "How far down the camera tilts."],
 ];
 const ROAD_SLIDERS: SliderDef[] = [
-  ["roadWidth", "Road width", 9, 36, 0.5, "How wide the spiral tower road is."],
+  ["roadWidth", "Road width", 9, 48, 0.5, "How wide the spiral tower road is."],
   ["roadBank", "Road banking into turns", 0, 2, 0.05, "How much the road tilts into its turns, Speed Racer style. 0 = flat."],
   ["guardrails", "Guardrails (0 = off)", 0, 1, 1, "Low rails on the elevated road. Jump them if you want off."],
 ];
@@ -2076,6 +2079,25 @@ function stepInner(dt: number) {
     pitchVel = THREE.MathUtils.clamp(pitchVel, -maxSpin, maxSpin);
     rollVel = THREE.MathUtils.clamp(rollVel, -maxSpin, maxSpin);
     roll += rollVel * dt; pitch += pitchVel * dt;
+    // Air turn: A/D alone is gentle steering, but Shift+A/D spins flat
+    // as fast as the ground drift-spin (drift rotation + spin
+    // continuation, same curves) — Alex: the air spin should match
+    // holding Shift on the ground. No steer input = yawVel just carries
+    // and slowly bleeds off, so releasing Shift mid-spin keeps rotating
+    // instead of snapping straight. Air turn spin slider scales the
+    // Shift rate; 0 turns it off.
+    if (steerIn !== 0) {
+      const targetYawVel = handbrake
+        ? steerIn * tune.airTurn * (tune.driftTurn * curveMul("driftTurn", speedFrac)
+            + tune.spin * curveMul("spin", driftFrac))
+        : steerIn * tune.steer * curveMul("steer", speedFrac);
+      // Chase the target fast enough to feel direct, slow enough that
+      // the spin builds like it does on the ground (weight dial).
+      yawVel += (targetYawVel - yawVel)
+        * (1 - Math.exp(-Math.max(tune.weight, 2.5) * 1.6 * dt));
+    } else {
+      yawVel *= Math.exp(-0.35 * dt);
+    }
     yaw += yawVel * dt; // spin carries into the air
     // Jump curve = gravity multiplier over hold time while Space is held and
     // rising. Dip it mid-curve for hang time. Letting go early = heavier
@@ -2307,7 +2329,7 @@ const _upAxis = new THREE.Vector3(0, 1, 0);
 };
 (window as unknown as { __state: () => unknown }).__state = () => ({
   x: pos.x, y: pos.y, z: pos.z, vx: vel.x, vy: vel.y, vz: vel.z,
-  yaw, pitch, roll, grounded, overturned,
+  yaw, yawVel, pitch, roll, grounded, overturned,
   r: Math.hypot(pos.x, pos.z), gh: groundHeight(pos.x, pos.z, pos.y),
   sinkAmt, skipping, inPond: inPond(pos.x, pos.z),
   pond: { ...pond },

@@ -32,8 +32,8 @@ const CAM = {
 // the starting defaults until Alex hits "Make default", which saves their
 // own sliders + curves in localStorage; ↺ and Reset all return to that.
 const DEFAULTS: Tuning = {
-  engine: 60, accel: 1, topSpeed: 90, grip: 7, driftGrip: 0.5,
-  steer: 2.15, driftTurn: 3.95, spin: 4.1, jump: 13.75,
+  engine: 60, accel: 1, topSpeed: 90, grip: 7, driftGrip: 1,
+  steer: 2.15, driftTurn: 3.95, spin: 3.2, jump: 16,
   airSpin: 8.5, airLevel: 3, landingForgive: 2, weight: 4, camDist: 8.5, camHeight: 4.2, fovKick: 0,
   ...CAM,
   nose: 2.6, bodyLength: 4.95, bodyWidth: 3.4, bodyHeight: 2,
@@ -45,7 +45,7 @@ const DEFAULTS: Tuning = {
   // past them so the sliders have somewhere left to go.
   arenaSize: 340, wallHeight: 45, wallSteepness: 1, rampHeight: 12,
   // Water skip threshold (units/s, ~108 km/h), tire smoke, wind lines.
-  waterSkip: 30, smoke: 1, windLines: 1,
+  waterSkip: 30, smoke: 1.3, windLines: 1.2,
   // Movable sun, game-engine style: compass direction + height in the sky.
   sunAzimuth: 35, sunElevation: 42,
   // Spline road: width, auto-banking amount into turns, low guardrails.
@@ -87,7 +87,8 @@ type SavedDefault = { tuning: Tuning; curves: Record<CurveKey, Pt[]> };
 // v4: closer/lower chase framing (car bigger on screen) supersedes it.
 // v5: wider/taller body handback (3.4/2, cabin 1.3) supersedes it.
 // v6: maxed arena/wall/ramp + wide road handback supersedes it.
-const DEFAULT_KEY = "hohmanndrift-default-v6";
+// v7: driftGrip 1 / spin 3.2 / jump 16 / smoke 1.3 / wind 1.2 handback.
+const DEFAULT_KEY = "hohmanndrift-default-v7";
 const cloneCurves = (src: Record<CurveKey, Pt[]>): Record<CurveKey, Pt[]> =>
   Object.fromEntries(
     (Object.keys(CURVE_X) as CurveKey[]).map((k) => [k, src[k].map((p) => [...p] as Pt)]),

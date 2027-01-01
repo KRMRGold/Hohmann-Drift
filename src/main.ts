@@ -1,7 +1,7 @@
 import * as THREE from "three";
 import "./style.css";
 
-// hohmanndrift v0.7.0 — movement prototype.
+// hohmanndrift v0.8.0 — movement prototype.
 // The whole point: drift into a turn and keep going, into a spin, out the
 // other side still moving. Velocity, facing, grip and rotation are separate
 // dials on purpose — real tire physics fights that move, so we fake it.
@@ -22,19 +22,19 @@ const CAM = {
   camSpeedZoom: 1, camMinDist: 8, camSpinPull: 1, camSmooth: 1,
   // Spring chase: stiffness is the spring constant (omega = sqrt of it),
   // damping 1 = critically damped (fastest settle, no overshoot).
-  camSpring: 45, camDamping: 1, camLookahead: 0.1, camPitch: 17,
+  camSpring: 45, camDamping: 1, camLookahead: 0, camPitch: 17,
 };
 
-// Alex's handback 2026-12-30 — still feeling it out, not locked. These are
+// Alex's handback 2027-01-01 — still feeling it out, not locked. These are
 // the starting defaults until Alex hits "Make default", which saves their
 // own sliders + curves in localStorage; ↺ and Reset all return to that.
 const DEFAULTS: Tuning = {
   engine: 60, accel: 1, topSpeed: 90, grip: 7, driftGrip: 0.5,
-  steer: 2.15, driftTurn: 3.95, spin: 4.1, jump: 11,
-  airSpin: 7, airLevel: 1, landingForgive: 1, weight: 4, camDist: 9.5, camHeight: 4.9, fovKick: 0,
+  steer: 2.15, driftTurn: 3.95, spin: 4.1, jump: 13.75,
+  airSpin: 8.5, airLevel: 3, landingForgive: 2, weight: 4, camDist: 11.5, camHeight: 6.8, fovKick: 0,
   ...CAM,
-  nose: 1.3, bodyLength: 4.95, bodyWidth: 2.1, bodyHeight: 1.05,
-  cabinPos: -0.05, cabinSize: 1.05, wheelSize: 1,
+  nose: 2.6, bodyLength: 4.95, bodyWidth: 2.8, bodyHeight: 1.8,
+  cabinPos: 0.45, cabinSize: 1.35, wheelSize: 1.3,
   // Bowl arena: flat radius, lip height, steepness (wall run = height /
   // steepness), ramp lip height. Arena sliders rebuild the bowl live.
   // Alex maxed all four 2026-12-31, so these are the defaults and the
@@ -60,13 +60,20 @@ const flatCurve = (): Pt[] => [[0, 1], [1, 1]];
 const curves: Record<CurveKey, Pt[]> = Object.fromEntries(
   Object.keys(CURVE_X).map((k) => [k, flatCurve()]),
 ) as Record<CurveKey, Pt[]>;
+// Alex's handback curve: air roll/flip eases off late in the air.
+const DEFAULT_CURVES: Record<CurveKey, Pt[]> = Object.fromEntries(
+  Object.keys(CURVE_X).map((k) => [k, flatCurve()]),
+) as Record<CurveKey, Pt[]>;
+DEFAULT_CURVES.airSpin = [[0, 1], [0.9011017320409879, 0.31], [1, 1]];
 // --- your default --------------------------------------------------------
 // "Make default" snapshots every slider + curve into localStorage. That
 // snapshot is what ↺ per-slider and "Reset all to default" go back to, and
 // it's where the game starts on reload. No snapshot yet = Alex's handback
 // values above with flat curves.
 type SavedDefault = { tuning: Tuning; curves: Record<CurveKey, Pt[]> };
-const DEFAULT_KEY = "hohmanndrift-default-v1";
+// v2: Alex's 2027-01-01 handback supersedes the old saved default, so
+// the game actually starts at the values above. Setups are untouched.
+const DEFAULT_KEY = "hohmanndrift-default-v2";
 const cloneCurves = (src: Record<CurveKey, Pt[]>): Record<CurveKey, Pt[]> =>
   Object.fromEntries(
     (Object.keys(CURVE_X) as CurveKey[]).map((k) => [k, src[k].map((p) => [...p] as Pt)]),
@@ -75,7 +82,7 @@ function loadDefault(): SavedDefault {
   const fallback: SavedDefault = {
     tuning: { ...DEFAULTS },
     curves: Object.fromEntries(
-      (Object.keys(CURVE_X) as CurveKey[]).map((k) => [k, flatCurve()]),
+      (Object.keys(CURVE_X) as CurveKey[]).map((k) => [k, DEFAULT_CURVES[k].map((p) => [...p] as Pt)]),
     ) as Record<CurveKey, Pt[]>,
   };
   try {
@@ -152,48 +159,50 @@ function curveMul(key: CurveKey, x: number): number {
   return pts[pts.length - 1][1];
 }
 
-const SHAPE_SLIDERS: [keyof Tuning, string, number, number, number][] = [
-  ["nose", "Nose length", 0, 2.8, 0.05],
-  ["bodyLength", "Body length", 3.4, 6.4, 0.05],
-  ["bodyWidth", "Body width", 1.4, 2.8, 0.05],
-  ["bodyHeight", "Body height", 0.6, 1.8, 0.05],
-  ["cabinPos", "Cabin position", -1.6, 0.9, 0.05],
-  ["cabinSize", "Cabin size", 0.6, 1.6, 0.05],
-  ["wheelSize", "Wheel size", 0.6, 1.8, 0.05],
+// [key, label, min, max, step, plain description shown under the slider]
+type SliderDef = [keyof Tuning, string, number, number, number, string];
+const SHAPE_SLIDERS: SliderDef[] = [
+  ["nose", "Nose length", 0, 3.4, 0.05, "How far the hood stretches out front."],
+  ["bodyLength", "Body length", 3.4, 6.4, 0.05, "Overall length of the car body."],
+  ["bodyWidth", "Body width", 1.4, 3.4, 0.05, "How wide the car is."],
+  ["bodyHeight", "Body height", 0.6, 2.4, 0.05, "How tall the body sits."],
+  ["cabinPos", "Cabin position", -1.6, 0.9, 0.05, "Slides the cabin forward or back."],
+  ["cabinSize", "Cabin size", 0.6, 1.6, 0.05, "How big the cabin is."],
+  ["wheelSize", "Wheel size", 0.6, 1.8, 0.05, "How big the wheels are."],
 ];
-const SLIDERS: [keyof Tuning, string, number, number, number][] = [
-  ["engine", "Engine", 8, 90, 1],
-  ["accel", "Acceleration (launch punch)", 0, 3, 0.05],
-  ["topSpeed", "Top speed", 15, 120, 1],
-  ["grip", "Grip", 1, 16, 0.1],
-  ["driftGrip", "Grip while drifting", 0, 5, 0.1],
-  ["steer", "Steering", 0.5, 3.5, 0.05],
-  ["driftTurn", "Drift rotation", 0.5, 5, 0.05],
-  ["spin", "Spin continuation", 0, 5, 0.05],
-  ["jump", "Jump", 3, 20, 0.25],
-  ["airSpin", "Air roll / flip speed", 1, 10, 0.1],
-  ["airLevel", "Air leveling (wheels-down help)", 0, 3, 0.05],
-  ["landingForgive", "Landing forgiveness", 0, 2, 0.05],
-  ["weight", "Weight (higher = heavier)", 0.5, 8, 0.1],
+const SLIDERS: SliderDef[] = [
+  ["engine", "Engine", 8, 90, 1, "Raw push from the motor."],
+  ["accel", "Acceleration (launch punch)", 0, 3, 0.05, "How hard it launches off the line."],
+  ["topSpeed", "Top speed", 15, 120, 1, "Fastest the car will go."],
+  ["grip", "Grip", 1, 16, 0.1, "How hard tires hold the road normally."],
+  ["driftGrip", "Grip while drifting", 0, 5, 0.1, "Tire hold while Shift-drifting. Low = slidey."],
+  ["steer", "Steering", 0.5, 3.5, 0.05, "How sharply it turns."],
+  ["driftTurn", "Drift rotation", 0.5, 5, 0.05, "How fast the car rotates in a drift."],
+  ["spin", "Spin continuation", 0, 5, 0.05, "Extra rotation past sideways — the full spin."],
+  ["jump", "Jump", 3, 20, 0.25, "How hard Space launches you up."],
+  ["airSpin", "Air roll / flip speed", 1, 10, 0.1, "How fast Q/E/R/F rotate you in the air."],
+  ["airLevel", "Air leveling (wheels-down help)", 0, 6, 0.05, "Pulls the car wheels-down in the air. 0 = off."],
+  ["landingForgive", "Landing forgiveness", 0, 4, 0.05, "How crooked a landing still counts as landed."],
+  ["weight", "Weight (higher = heavier)", 0.5, 8, 0.1, "Heavier = slower to change direction."],
 ];
-const ARENA_SLIDERS: [keyof Tuning, string, number, number, number][] = [
-  ["arenaSize", "Arena size (flat radius)", 60, 260, 5],
-  ["wallHeight", "Bowl wall height", 6, 45, 1],
-  ["wallSteepness", "Bowl wall steepness", 0.5, 3.2, 0.05],
-  ["rampHeight", "Ramp height", 1, 12, 0.2],
+const ARENA_SLIDERS: SliderDef[] = [
+  ["arenaSize", "Arena size (flat radius)", 60, 260, 5, "Radius of the flat bowl floor."],
+  ["wallHeight", "Bowl wall height", 6, 45, 1, "How tall the sloped bowl wall is."],
+  ["wallSteepness", "Bowl wall steepness", 0.5, 3.2, 0.05, "Higher = wall climbs faster, more vert."],
+  ["rampHeight", "Ramp height", 1, 12, 0.2, "How tall the ramps are."],
 ];
-const CAMERA_SLIDERS: [keyof Tuning, string, number, number, number][] = [
-  ["camDist", "Camera distance", 6, 20, 0.5],
-  ["camHeight", "Camera height", 2, 9, 0.1],
-  ["fovKick", "FOV kick at speed", 0, 30, 1],
-  ["camSpeedZoom", "Camera speed zoom (max pullback)", 0, 12, 0.5],
-  ["camMinDist", "Camera minimum distance", 4, 16, 0.5],
-  ["camSpinPull", "Camera spin pullback", 0, 10, 0.5],
-  ["camSmooth", "Camera smoothing (higher = lazier)", 0.2, 3, 0.1],
-  ["camSpring", "Camera spring stiffness", 2, 140, 1],
-  ["camDamping", "Camera spring damping (1 = critical)", 0.3, 1.8, 0.05],
-  ["camLookahead", "Camera lookahead (velocity)", 0, 0.6, 0.02],
-  ["camPitch", "Camera pitch (degrees down)", 0, 40, 0.5],
+const CAMERA_SLIDERS: SliderDef[] = [
+  ["camDist", "Camera distance", 6, 20, 0.5, "How far behind the car the camera sits."],
+  ["camHeight", "Camera height", 2, 9, 0.1, "How high above the car the camera sits."],
+  ["fovKick", "FOV kick at speed", 0, 30, 1, "View widens at speed for sensation. 0 = off."],
+  ["camSpeedZoom", "Camera speed zoom (max pullback)", 0, 12, 0.5, "Extra distance the camera eases out at speed."],
+  ["camMinDist", "Camera minimum distance", 4, 16, 0.5, "Closest the camera is allowed to get."],
+  ["camSpinPull", "Camera spin pullback", 0, 10, 0.5, "Extra distance while spinning, so you see it."],
+  ["camSmooth", "Camera smoothing (higher = lazier)", 0.2, 3, 0.1, "How slowly camera changes happen."],
+  ["camSpring", "Camera spring stiffness", 2, 140, 1, "How tightly the camera chases behind you."],
+  ["camDamping", "Camera spring damping (1 = critical)", 0.3, 1.8, 0.05, "Under 1 = bouncy overshoot, over 1 = sluggish."],
+  ["camLookahead", "Camera lookahead (velocity)", 0, 0.6, 0.02, "Aims ahead of where you're moving. 0 = at the car."],
+  ["camPitch", "Camera pitch (degrees down)", 0, 40, 0.5, "How far down the camera tilts."],
 ];
 
 // --- scene ---------------------------------------------------------------
@@ -787,9 +796,9 @@ function refreshSliders() {
   nameInput.addEventListener("keyup", (e) => e.stopPropagation());
   makeSection("setups", "Setups", true).append(nameInput, saveSetup, setupList);
   renderSetups();
-  const addSliders = (list: typeof SLIDERS, heading: string, id: string, defaultOpen: boolean) => {
+  const addSliders = (list: SliderDef[], heading: string, id: string, defaultOpen: boolean) => {
     const body = makeSection(id, heading, defaultOpen);
-    for (const [key, label, min, max, step] of list) {
+    for (const [key, label, min, max, step, desc] of list) {
     const row = document.createElement("div");
     row.className = "row";
     const lab = document.createElement("label");
@@ -826,13 +835,16 @@ function refreshSliders() {
         if (openCurve === key) { openCurve = null; curvePanel.classList.add("hidden"); return; }
         openCurve = key as CurveKey;
         curveTitle.textContent = `${label} × vs ${CURVE_X[openCurve]} — drag points, click adds, right-click deletes, double-click resets`;
-        row.after(curvePanel);
+        descEl.after(curvePanel);
         curvePanel.classList.remove("hidden");
         drawCurve();
       };
       row.appendChild(curveBtn);
     }
-    body.appendChild(row);
+    const descEl = document.createElement("p");
+    descEl.className = "slider-desc";
+    descEl.textContent = desc;
+    body.append(row, descEl);
     outputs.set(key, out); inputs.set(key, input);
     }
   };
@@ -869,6 +881,9 @@ function refreshSliders() {
       applyScale();
     };
     row.append(lab, input, resetBtn);
+    const gfxDesc = document.createElement("p");
+    gfxDesc.className = "slider-desc";
+    gfxDesc.textContent = "Resolution the game renders at. Lower = more FPS, softer picture.";
     const shadowRow = document.createElement("label");
     shadowRow.className = "check-row";
     const shadowBox = document.createElement("input");
@@ -880,27 +895,46 @@ function refreshSliders() {
       persistGraphics();
     };
     shadowRow.append(shadowBox, document.createTextNode(" Shadows"));
-    body.append(row, shadowRow);
+    body.append(row, gfxDesc, shadowRow);
   }
-  const exp = document.createElement("button");
-  exp.textContent = "Export settings JSON";
-  exp.onclick = async () => {
-    const json = JSON.stringify(
-      { ...tune, curves, default: savedDefault, setups },
-      null, 2,
-    );
-    try { await navigator.clipboard.writeText(json); exp.textContent = "Copied — paste it back"; }
-    catch { exp.textContent = "Copy failed, downloading"; }
+  const settingsJson = () => JSON.stringify(
+    { ...tune, curves, default: savedDefault, setups }, null, 2);
+  const copyBtn = document.createElement("button");
+  copyBtn.textContent = "Copy JSON";
+  copyBtn.title = "Copy settings JSON to the clipboard — no download";
+  copyBtn.onclick = async () => {
+    const json = settingsJson();
+    let ok = false;
+    try { await navigator.clipboard.writeText(json); ok = true; }
+    catch {
+      // Clipboard API can be blocked (permissions/focus); fall back to
+      // the old textarea + execCommand path before giving up.
+      const ta = document.createElement("textarea");
+      ta.value = json;
+      ta.style.position = "fixed"; ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.select();
+      try { ok = document.execCommand("copy"); } catch { ok = false; }
+      ta.remove();
+    }
+    copyBtn.textContent = ok ? "Copied — paste it back" : "Copy failed — use Download";
+    setTimeout(() => (copyBtn.textContent = "Copy JSON"), 2500);
+  };
+  const dlBtn = document.createElement("button");
+  dlBtn.textContent = "Download JSON";
+  dlBtn.title = "Download settings as a .json file";
+  dlBtn.onclick = () => {
     const a = document.createElement("a");
-    a.href = URL.createObjectURL(new Blob([json], { type: "application/json" }));
+    a.href = URL.createObjectURL(new Blob([settingsJson()], { type: "application/json" }));
     a.download = "hohmanndrift-tuning.json";
     a.click();
-    setTimeout(() => (exp.textContent = "Export settings JSON"), 2500);
+    URL.revokeObjectURL(a.href);
   };
+  inspector.append(copyBtn, dlBtn);
   const note = document.createElement("p");
   note.className = "note";
   note.textContent = "Tab hides this. Make default saves the current sliders + curves as the thing ↺ and Reset all come back to. Setups are named saves of the whole feel. ∿ opens a curve — y multiplies the slider, flat 1× = no change. The move to test: get speed, hold Shift + steer, and don't let go — the drift should keep rotating into a full spin and catch facing the new way.";
-  inspector.append(exp, note);
+  inspector.append(note);
   refreshSliders();
 }
 
@@ -1024,7 +1058,7 @@ function stepInner(dt: number) {
     const wrapPi = (a: number) => Math.atan2(Math.sin(a), Math.cos(a));
     const clearance = pos.y - groundHeight(pos.x, pos.z);
     const nearGround = vel.y < 0
-      ? THREE.MathUtils.clamp(1 - clearance / 10, 0, 1) : 0;
+      ? THREE.MathUtils.clamp(1 - clearance / (10 + 3 * tune.landingForgive), 0, 1) : 0;
     const flipping = down("KeyQ", "KeyE", "KeyR", "KeyF");
     const levelNow = flipping ? 0
       : tune.airLevel * curveMul("airLevel", airTime / 1.5)
@@ -1034,13 +1068,15 @@ function stepInner(dt: number) {
     // carry momentum through level into a roof landing. Releasing the
     // key is the intent signal — while held, none of this applies.
     const dampRate = flipping ? 0.7
-      : 0.7 + Math.min(tune.airLevel, 1.5) * 0.9
-        + nearGround * 2.2 * tune.landingForgive * Math.min(tune.airLevel, 1.5);
+      : 0.7 + Math.min(tune.airLevel, 3) * 0.9
+        + nearGround * 2.2 * tune.landingForgive * Math.min(tune.airLevel, 3) / 1.5;
     rollVel *= Math.exp(-dampRate * dt); pitchVel *= Math.exp(-dampRate * dt);
     if (levelNow > 0) {
-      const lvl = Math.min(levelNow, 2);
+      const lvl = Math.min(levelNow, 3.5);
       const torque = (err: number, velNow: number, kp: number, kd: number) => {
-        if (Math.abs(err) > 2.2) return 0; // roof-down: no rescue
+        // Roof-down: no rescue — but forgiveness widens how far past
+        // sideways still gets pulled back (126° at 0, ~155° at max).
+        if (Math.abs(err) > Math.min(2.7, 2.2 + 0.15 * tune.landingForgive)) return 0;
         const spinFade = THREE.MathUtils.clamp(1 - Math.abs(velNow) / 9, 0.25, 1);
         return (err * kp * spinFade - velNow * kd) * lvl;
       };
@@ -1151,10 +1187,11 @@ function stepInner(dt: number) {
       // nose/tail landing tips onto the wheels instead of overturning;
       // 0 = the old ~52° window). Pitch gets more slack than roll.
       const forgive = tune.landingForgive;
+      const fWin = 1 - Math.exp(-forgive / 1.5); // diminishing: max forgive ~100° pitch, never roof
       const landed = steep
-        ? off(pitch) < 1.1 + 0.3 * forgive && off(roll) < 1.1 + 0.2 * forgive
-        : off(pitch - sp.pitch) < 0.9 + 0.5 * forgive
-          && off(roll - sp.roll) < 0.9 + 0.35 * forgive;
+        ? off(pitch) < 1.1 + 0.55 * fWin && off(roll) < 1.1 + 0.4 * fWin
+        : off(pitch - sp.pitch) < 0.9 + 0.85 * fWin
+          && off(roll - sp.roll) < 0.9 + 0.6 * fWin;
       if (landed) {
         // Don't snap pitch/roll to an 80° wall in one frame; grounded
         // slope alignment eases the body over as it slides. On flat-ish

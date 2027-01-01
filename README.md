@@ -2,7 +2,7 @@
 
 A car game about not stopping the drift. Drift into a turn and keep going — into a spin, out the other side, still moving. Heavy car, redline energy.
 
-Right now it's a movement prototype: one boxy muscle car, a big bowl arena with sloped walls you can ride up and launch off (land back in), working ramps, cones, and a panel of sliders, car shape included — nose length first. The sliders are the point — tweak how it feels, hit Export, paste the JSON back. Every slider has a ↺ reset, and most driving settings have a ∿ curve graph (acceleration vs speed, steering vs speed, jump hang time, camera vs speed...) where the curve multiplies the slider.
+Right now it's a movement prototype: one boxy muscle car, a big bowl arena with sloped walls you can ride up and launch off (land back in), working ramps, cones, and a panel of sliders, car shape included — nose length first. The sliders are the point — tweak how it feels, hit Copy JSON, paste it back (or Download JSON for a file). Every slider has a plain description under it and a ↺ reset, and most driving settings have a ∿ curve graph (acceleration vs speed, steering vs speed, jump hang time, camera vs speed...) where the curve multiplies the slider.
 
 ## Play it
 
@@ -27,7 +27,7 @@ npm run dev
 - T — reset
 - Tab — hide the sliders. Panel sections (Setups, Car shape, Driving, Arena, Camera, Graphics) fold away with their ▾ arrows and remember how you left them
 
-No presets — make your own. **Make default** saves the current sliders and curves as your default (↺ on a slider and Reset all come back to it, and the game starts there on reload). **Setups** are named saves of the whole feel, like themes: dial something in, name it, save it, load it back later. Both live in your browser's local storage and ride along in the Export JSON.
+No presets — make your own. **Make default** saves the current sliders and curves as your default (↺ on a slider and Reset all come back to it, and the game starts there on reload). **Setups** are named saves of the whole feel, like themes: dial something in, name it, save it, load it back later. Both live in your browser's local storage and ride along in the copied/downloaded JSON.
 
 FPS rough? The Graphics section has a render scale slider (lower = more FPS) and a shadows toggle. The Arena section has sliders for bowl size, wall height/steepness, and ramp height — the bowl rebuilds live, and taller ramps get a longer run so the lip stays driveable. Airborne, the car gently levels itself wheels-down — strongest nose/tail-first, so landing on the front or back tips back onto the wheels instead of overturning. It turns off while you hold a flip/roll key and won't rescue a roof landing. The Air leveling and Landing forgiveness sliders dial it (0 = raw). Steep ground works like it does in other games: past about 45° the tires stop gripping and the wall becomes a slide — momentum still carries you up and off the lip, but you can't park on it, and landing on it slides you back down instead of sticking. Later, if the movement earns it: water you can skip across, objects with physics, hovercars, a garage where the car sits on an omni-treadmill, some puzzly trials.
 

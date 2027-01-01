@@ -1,7 +1,7 @@
 import * as THREE from "three";
 import "./style.css";
 
-// hohmanndrift v0.4.6 — movement prototype.
+// hohmanndrift v0.5.0 — movement prototype.
 // The whole point: drift into a turn and keep going, into a spin, out the
 // other side still moving. Velocity, facing, grip and rotation are separate
 // dials on purpose — real tire physics fights that move, so we fake it.
@@ -14,6 +14,7 @@ type Tuning = {
   camSpring: number; camDamping: number; camLookahead: number; camPitch: number;
   nose: number; bodyLength: number; bodyWidth: number; bodyHeight: number;
   cabinPos: number; cabinSize: number; wheelSize: number;
+  arenaSize: number; wallHeight: number; wallSteepness: number; rampHeight: number;
 };
 // Camera defaults stay near-fixed: speed/spin pullback is a slow drift of
 // a unit or so, not a pump on every throttle or steering input.
@@ -34,6 +35,9 @@ const DEFAULTS: Tuning = {
   ...CAM,
   nose: 1.3, bodyLength: 4.95, bodyWidth: 2.1, bodyHeight: 1.05,
   cabinPos: -0.05, cabinSize: 1.05, wheelSize: 1,
+  // Bowl arena: flat radius, lip height, steepness (wall run = height /
+  // steepness), ramp lip height. Arena sliders rebuild the bowl live.
+  arenaSize: 110, wallHeight: 16, wallSteepness: 1.1, rampHeight: 3.2,
 };
 const tune: Tuning = { ...DEFAULTS };
 
@@ -168,6 +172,12 @@ const SLIDERS: [keyof Tuning, string, number, number, number][] = [
   ["airSpin", "Air roll / flip speed", 1, 10, 0.1],
   ["weight", "Weight (higher = heavier)", 0.5, 8, 0.1],
 ];
+const ARENA_SLIDERS: [keyof Tuning, string, number, number, number][] = [
+  ["arenaSize", "Arena size (flat radius)", 60, 180, 5],
+  ["wallHeight", "Bowl wall height", 6, 30, 1],
+  ["wallSteepness", "Bowl wall steepness", 0.5, 2.2, 0.05],
+  ["rampHeight", "Ramp height", 1, 8, 0.2],
+];
 const CAMERA_SLIDERS: [keyof Tuning, string, number, number, number][] = [
   ["camDist", "Camera distance", 6, 20, 0.5],
   ["camHeight", "Camera height", 2, 9, 0.1],
@@ -191,7 +201,7 @@ document.getElementById("app")!.appendChild(renderer.domElement);
 
 const scene = new THREE.Scene();
 scene.background = new THREE.Color(0x1a1e33);
-scene.fog = new THREE.Fog(0x1a1e33, 90, 320);
+scene.fog = new THREE.Fog(0x1a1e33, 140, 520);
 const camera = new THREE.PerspectiveCamera(62, innerWidth / innerHeight, 0.1, 600);
 
 scene.add(new THREE.HemisphereLight(0xbdd0ff, 0x2a2135, 1.1));
@@ -203,57 +213,184 @@ sun.shadow.camera.left = sun.shadow.camera.bottom = -60;
 sun.shadow.camera.right = sun.shadow.camera.top = 60;
 scene.add(sun, sun.target);
 
-const ground = new THREE.Mesh(
-  new THREE.PlaneGeometry(600, 600),
-  new THREE.MeshStandardMaterial({ color: 0x232742, roughness: 1 }),
-);
-ground.rotation.x = -Math.PI / 2;
-ground.receiveShadow = true;
-scene.add(ground);
-const grid = new THREE.GridHelper(600, 120, 0xe63b2e, 0x3a4066);
-(grid.material as THREE.Material).transparent = true;
-(grid.material as THREE.Material).opacity = 0.35;
-grid.position.y = 0.02;
-scene.add(grid);
+// --- bowl arena ----------------------------------------------------------
+// Heightfield ground, no physics engine: one height function drives the
+// mesh, the car's slope pitch/roll, gravity along the slope, and launches.
+// Flat floor out to arenaSize, then a quarter-pipe wall (ellipse arc, so
+// the lip goes near-vertical like a skate bowl), a rim you can land on,
+// and an outer slope back down so escaping isn't a soft-lock. Ride the
+// wall fast enough and your velocity rotates up the slope until it points
+// at the sky — you launch, hang, and land back in the bowl.
+const wallRun = () => tune.wallHeight / tune.wallSteepness;
+function bowlHeight(x: number, z: number): number {
+  const r = Math.hypot(x, z);
+  const R = tune.arenaSize, H = tune.wallHeight, W = wallRun();
+  if (r <= R) return 0;
+  if (r <= R + W) {
+    const t = (r - R) / W;
+    return H * (1 - Math.sqrt(Math.max(0, 1 - t * t)));
+  }
+  if (r <= R + W + 5) return H; // rim
+  const t = Math.min(1, (r - R - W - 5) / 24);
+  return H * (1 - t * t * (3 - 2 * t)); // outer slope down
+}
 
-// Playground bits: cones to slalom, blocks to aim at, one ramp.
+// Ramps: drive up the curved face, leave the lip with whatever velocity
+// the slope gave you. Same heightfield as the bowl — max() of the two.
+type RampDef = { x: number; z: number; dx: number; dz: number; length: number; width: number; scale: number };
+const RAMPS: RampDef[] = [
+  { x: 18, z: -2, dx: 0, dz: 1, length: 11, width: 8, scale: 1 },
+  { x: -38, z: 34, dx: -1, dz: 0, length: 13, width: 9, scale: 1.4 },
+  { x: 44, z: -48, dx: 0, dz: -1, length: 12, width: 8, scale: 1.2 },
+];
+function rampHeightAt(x: number, z: number): number {
+  let h = 0;
+  for (const r of RAMPS) {
+    const px = x - r.x, pz = z - r.z;
+    const u = px * r.dx + pz * r.dz;          // along the ramp, 0..length
+    const v = -px * r.dz + pz * r.dx;         // across it
+    if (u > 0 && u < r.length && Math.abs(v) < r.width / 2)
+      h = Math.max(h, tune.rampHeight * r.scale * Math.pow(u / r.length, 1.35));
+  }
+  return h;
+}
+function groundHeight(x: number, z: number): number {
+  return Math.max(bowlHeight(x, z), rampHeightAt(x, z));
+}
+// Surface normal from the height gradient. Gradient is clamped so the
+// near-vertical lip reads as ~80 degrees, not a wall you stick to.
+const _n = new THREE.Vector3();
+function groundNormal(x: number, z: number): THREE.Vector3 {
+  const e = 0.4;
+  let gx = (groundHeight(x + e, z) - groundHeight(x - e, z)) / (2 * e);
+  let gz = (groundHeight(x, z + e) - groundHeight(x, z - e)) / (2 * e);
+  const g = Math.hypot(gx, gz), maxG = Math.tan(THREE.MathUtils.degToRad(80));
+  if (g > maxG) { gx *= maxG / g; gz *= maxG / g; }
+  return _n.set(-gx, 1, -gz).normalize();
+}
+
+// Distant apron so the bowl doesn't float in void.
+const apron = new THREE.Mesh(
+  new THREE.PlaneGeometry(1400, 1400),
+  new THREE.MeshStandardMaterial({ color: 0x1d2242, roughness: 1 }),
+);
+apron.rotation.x = -Math.PI / 2;
+apron.position.y = -0.08;
+apron.receiveShadow = true;
+scene.add(apron);
+
+let arenaGroup: THREE.Group | null = null;
+function buildArena() {
+  if (arenaGroup) {
+    scene.remove(arenaGroup);
+    arenaGroup.traverse((o) => {
+      if (o instanceof THREE.Mesh || o instanceof THREE.LineSegments) {
+        o.geometry.dispose();
+        (o.material as THREE.Material).dispose();
+      }
+    });
+  }
+  arenaGroup = new THREE.Group();
+  const R = tune.arenaSize, W = wallRun(), extent = R + W + 34;
+  // Bowl mesh: polar grid so vertices follow the wall profile cleanly.
+  // Vertex-color bands every 10 units + a red lip band read as speed cues.
+  const rings = 72, spokes = 96;
+  const posArr: number[] = [], colArr: number[] = [], idx: number[] = [];
+  const cFloor = new THREE.Color(0x2e3460), cBand = new THREE.Color(0x39406e),
+    cWall = new THREE.Color(0x5a3d7a), cLip = new THREE.Color(0xe63b2e);
+  for (let i = 0; i <= rings; i++) {
+    // Denser rings on the wall where the profile bends.
+    const t = i / rings;
+    const r = extent * Math.pow(t, 1.35);
+    for (let j = 0; j <= spokes; j++) {
+      const a = (j / spokes) * Math.PI * 2;
+      const x = Math.cos(a) * r, z = Math.sin(a) * r;
+      posArr.push(x, bowlHeight(x, z), z);
+      const c = r > R + W - 1.2 && r < R + W + 1.2 ? cLip
+        : r > R ? cWall
+        : Math.floor(r / 10) % 2 ? cBand : cFloor;
+      colArr.push(c.r, c.g, c.b);
+    }
+  }
+  for (let i = 0; i < rings; i++) for (let j = 0; j < spokes; j++) {
+    const a = i * (spokes + 1) + j, b = a + spokes + 1;
+    idx.push(a, a + 1, b, b, a + 1, b + 1);
+  }
+  const bowlGeo = new THREE.BufferGeometry();
+  bowlGeo.setAttribute("position", new THREE.Float32BufferAttribute(posArr, 3));
+  bowlGeo.setAttribute("color", new THREE.Float32BufferAttribute(colArr, 3));
+  bowlGeo.setIndex(idx);
+  bowlGeo.computeVertexNormals();
+  const bowl = new THREE.Mesh(bowlGeo,
+    new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 1 }));
+  bowl.receiveShadow = true;
+  arenaGroup.add(bowl);
+
+  // Surface rings every 20 units (and up the wall) — speed cues that
+  // follow the heightfield, replacing the old flat grid.
+  const ringPts: number[] = [];
+  for (let rr = 20; rr < R + W; rr += 20) {
+    for (let j = 0; j < 96; j++) {
+      const a0 = (j / 96) * Math.PI * 2, a1 = ((j + 1) / 96) * Math.PI * 2;
+      ringPts.push(Math.cos(a0) * rr, bowlHeight(Math.cos(a0) * rr, Math.sin(a0) * rr) + 0.04, Math.sin(a0) * rr,
+                   Math.cos(a1) * rr, bowlHeight(Math.cos(a1) * rr, Math.sin(a1) * rr) + 0.04, Math.sin(a1) * rr);
+    }
+  }
+  const ringGeo = new THREE.BufferGeometry();
+  ringGeo.setAttribute("position", new THREE.Float32BufferAttribute(ringPts, 3));
+  const ringsLine = new THREE.LineSegments(ringGeo,
+    new THREE.LineBasicMaterial({ color: 0x7a86c8, transparent: true, opacity: 0.5 }));
+  arenaGroup.add(ringsLine);
+
+  // Ramp meshes from the same profile the heightfield uses.
+  const rampMat = new THREE.MeshStandardMaterial({ color: 0x8a2be2, roughness: 0.8, side: THREE.DoubleSide });
+  for (const r of RAMPS) {
+    const segs = 14, rp: number[] = [], ri: number[] = [];
+    for (let i = 0; i <= segs; i++) {
+      const u = (i / segs) * r.length;
+      const h = tune.rampHeight * r.scale * Math.pow(u / r.length, 1.35);
+      for (const v of [-r.width / 2, r.width / 2])
+        rp.push(r.x + r.dx * u - r.dz * v, h, r.z + r.dz * u + r.dx * v);
+    }
+    for (let i = 0; i < segs; i++) {
+      const a = i * 2;
+      ri.push(a, a + 2, a + 1, a + 2, a + 3, a + 1);
+    }
+    // Back face at the lip + side skirts so it reads solid from behind.
+    const lipH = tune.rampHeight * r.scale;
+    const base = rp.length / 3;
+    const corner = (u: number, v: number, y: number) =>
+      [r.x + r.dx * u - r.dz * v, y, r.z + r.dz * u + r.dx * v] as const;
+    rp.push(...corner(r.length, -r.width / 2, lipH), ...corner(r.length, r.width / 2, lipH),
+            ...corner(r.length, -r.width / 2, 0), ...corner(r.length, r.width / 2, 0));
+    ri.push(base, base + 2, base + 1, base + 2, base + 3, base + 1);
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute("position", new THREE.Float32BufferAttribute(rp, 3));
+    geo.setIndex(ri);
+    geo.computeVertexNormals();
+    const mesh = new THREE.Mesh(geo, rampMat);
+    mesh.castShadow = mesh.receiveShadow = true;
+    arenaGroup.add(mesh);
+  }
+  scene.add(arenaGroup);
+}
+buildArena();
+
+// Playground bits: cones to slalom, blocks to aim at. (No physics on
+// these yet — drive through them; that's a later pass.)
 const coneMat = new THREE.MeshStandardMaterial({ color: 0xff6a2a, roughness: 0.7 });
 for (let i = 0; i < 14; i++) {
   const cone = new THREE.Mesh(new THREE.ConeGeometry(0.45, 1.1, 12), coneMat);
-  cone.position.set((i % 2 ? 6 : -6), 0.55, 25 + i * 9);
+  cone.position.set((i % 2 ? 6 : -6), 0.55, 25 + i * 6);
   cone.castShadow = true;
   scene.add(cone);
 }
 const blockMat = new THREE.MeshStandardMaterial({ color: 0x39406e, roughness: 0.9 });
-for (const [x, z, s] of [[-28, 40, 6], [30, 70, 8], [-35, -30, 7], [26, -45, 5], [0, 150, 10]] as const) {
+for (const [x, z, s] of [[-28, 40, 6], [30, 70, 8], [-35, -30, 7], [26, -45, 5], [-60, -60, 9], [65, 30, 7]] as const) {
   const b = new THREE.Mesh(new THREE.BoxGeometry(s, s, s), blockMat);
   b.position.set(x, s / 2, z);
   b.castShadow = b.receiveShadow = true;
   scene.add(b);
-}
-// Ramp: rises toward +z, lip at z=8. Height function shared with physics.
-const RAMP = { x: 18, z0: -2, z1: 8, width: 7, height: 3.2 };
-const rampGeo = new THREE.BufferGeometry();
-{
-  const w = RAMP.width / 2, h = RAMP.height, z0 = RAMP.z0, z1 = RAMP.z1;
-  const v = new Float32Array([
-    -w,0,z0,  w,0,z0,  w,h,z1,   -w,0,z0,  w,h,z1,  -w,h,z1, // slope
-    -w,0,z1,  -w,h,z1,  w,h,z1,  -w,0,z1,  w,h,z1,  w,0,z1,  // back
-    -w,0,z0,  -w,h,z1,  -w,0,z1,                              // left
-     w,0,z0,   w,0,z1,   w,h,z1,                              // right
-  ]);
-  rampGeo.setAttribute("position", new THREE.BufferAttribute(v, 3));
-  rampGeo.computeVertexNormals();
-}
-const ramp = new THREE.Mesh(rampGeo, new THREE.MeshStandardMaterial({ color: 0x8a2be2, roughness: 0.8, side: THREE.DoubleSide }));
-ramp.position.x = RAMP.x;
-ramp.castShadow = ramp.receiveShadow = true;
-scene.add(ramp);
-
-function groundHeight(x: number, z: number): number {
-  if (Math.abs(x - RAMP.x) < RAMP.width / 2 && z > RAMP.z0 && z < RAMP.z1)
-    return ((z - RAMP.z0) / (RAMP.z1 - RAMP.z0)) * RAMP.height;
-  return 0;
 }
 
 // --- car -----------------------------------------------------------------
@@ -340,8 +477,18 @@ function reset() {
 
 // Flip back onto the wheels where you are: same spot, same heading, keep
 // whatever speed you still have, small hop so it reads as a flip not a snap.
+// Pitch/roll that align the body to the slope under the car, in car frame.
+function slopePitchRoll(x: number, z: number): { pitch: number; roll: number } {
+  const n = groundNormal(x, z);
+  const gx = -n.x / n.y, gz = -n.z / n.y; // height gradient
+  const slopeFwd = gx * Math.sin(yaw) + gz * Math.cos(yaw);
+  const slopeSide = gx * Math.cos(yaw) - gz * Math.sin(yaw);
+  return { pitch: -Math.atan(slopeFwd), roll: Math.atan(slopeSide) };
+}
+
 function flipUpright() {
-  pitch = roll = pitchVel = rollVel = 0;
+  const s = slopePitchRoll(pos.x, pos.z);
+  pitch = s.pitch; roll = s.roll; pitchVel = rollVel = 0;
   overturned = false;
   vel.y = 3;
   grounded = false;
@@ -353,7 +500,7 @@ const inspector = document.getElementById("inspector")!;
 const outputs = new Map<keyof Tuning, HTMLOutputElement>();
 const inputs = new Map<keyof Tuning, HTMLInputElement>();
 function refreshSliders() {
-  for (const [key] of [...SHAPE_SLIDERS, ...SLIDERS, ...CAMERA_SLIDERS]) {
+  for (const [key] of [...SHAPE_SLIDERS, ...SLIDERS, ...ARENA_SLIDERS, ...CAMERA_SLIDERS]) {
     inputs.get(key)!.value = String(tune[key]);
     outputs.get(key)!.textContent = tune[key].toFixed(2).replace(/\.?0+$/, "");
   }
@@ -480,7 +627,7 @@ function refreshSliders() {
     Object.assign(tune, savedDefault.tuning);
     for (const k of Object.keys(CURVE_X) as CurveKey[])
       curves[k] = savedDefault.curves[k].map((p) => [...p] as Pt);
-    buildCar(); refreshSliders(); drawCurve();
+    buildCar(); buildArena(); refreshSliders(); drawCurve();
   };
   inspector.append(makeDefault, resetAll);
 
@@ -496,7 +643,7 @@ function refreshSliders() {
     Object.assign(tune, snap.tuning);
     for (const k of Object.keys(CURVE_X) as CurveKey[])
       curves[k] = snap.curves[k].map((p) => [...p] as Pt);
-    buildCar(); refreshSliders(); drawCurve();
+    buildCar(); buildArena(); refreshSliders(); drawCurve();
   };
   const renderSetups = () => {
     setupList.replaceChildren();
@@ -556,7 +703,7 @@ function refreshSliders() {
     lab.appendChild(out);
     const input = document.createElement("input");
     input.type = "range"; input.min = String(min); input.max = String(max); input.step = String(step);
-    input.oninput = () => { tune[key] = Number(input.value); if (list === SHAPE_SLIDERS) buildCar(); refreshSliders(); };
+    input.oninput = () => { tune[key] = Number(input.value); if (list === SHAPE_SLIDERS) buildCar(); if (list === ARENA_SLIDERS) buildArena(); refreshSliders(); };
     const resetBtn = document.createElement("button");
     resetBtn.className = "mini"; resetBtn.textContent = "↺";
     resetBtn.title = `Reset ${label} to your default`;
@@ -565,6 +712,7 @@ function refreshSliders() {
       if (key in CURVE_X)
         curves[key as CurveKey] = savedDefault.curves[key as CurveKey].map((p) => [...p] as Pt);
       if (list === SHAPE_SLIDERS) buildCar();
+      if (list === ARENA_SLIDERS) buildArena();
       refreshSliders(); drawCurve();
     };
     row.append(lab, input, resetBtn);
@@ -588,6 +736,7 @@ function refreshSliders() {
   };
   addSliders(SHAPE_SLIDERS, "Car shape \u2014 nose first", "shape", true);
   addSliders(SLIDERS, "Driving", "driving", true);
+  addSliders(ARENA_SLIDERS, "Arena — bowl + ramps", "arena", false);
   addSliders(CAMERA_SLIDERS, "Camera", "camera", false);
   const exp = document.createElement("button");
   exp.textContent = "Export settings JSON";
@@ -616,6 +765,12 @@ const fwd = new THREE.Vector3(), right = new THREE.Vector3(), tmp = new THREE.Ve
 let driftAngle = 0;
 
 function step(dt: number) {
+  const speedNow = Math.hypot(vel.x, vel.y, vel.z);
+  const n = Math.min(16, Math.max(1, Math.ceil((speedNow * dt) / 0.25)));
+  for (let i = 0; i < n; i++) stepInner(dt / n);
+}
+function stepInner(dt: number) {
+  let jumped = false;
   const throttle = down("KeyW", "ArrowUp") ? 1 : down("KeyS", "ArrowDown") ? -1 : 0;
   // D steers toward screen-right; with nose +z that is negative yaw.
   const steerIn = (down("KeyA", "ArrowLeft") ? 1 : 0) - (down("KeyD", "ArrowRight") ? 1 : 0);
@@ -663,10 +818,24 @@ function step(dt: number) {
     yawVel += (targetYawVel - yawVel) * (1 - Math.exp(-tune.weight * curveMul("weight", speedFrac) * dt));
     yaw += yawVel * dt;
 
-    if (down("Space")) { vel.y = tune.jump; grounded = false; airTime = 0; }
-    // Body lean into drift, settle pitch/roll.
-    roll += ((handbrake ? -steerIn * 0.06 : steerIn * 0.04) - roll) * Math.min(1, 8 * dt);
-    pitch += (0 - pitch) * Math.min(1, 8 * dt);
+    // Slope physics: gravity pulls along the surface (slows you up the
+    // bowl wall, speeds you back down), and velocity is constrained to
+    // the surface tangent — so riding up the wall rotates your velocity
+    // skyward. At the lip that velocity is your launch. Same on ramps.
+    const n = groundNormal(pos.x, pos.z);
+    vel.x += 22 * n.x * n.y * dt;
+    vel.y += (-22 + 22 * n.y * n.y) * dt;
+    vel.z += 22 * n.z * n.y * dt;
+    vel.addScaledVector(n, -vel.dot(n));
+
+    if (down("Space")) {
+      vel.addScaledVector(n, tune.jump);
+      grounded = false; airTime = 0; jumped = true;
+    }
+    // Body aligns to the slope, plus a little lean into drift.
+    const sp = slopePitchRoll(pos.x, pos.z);
+    roll += (sp.roll + (handbrake ? -steerIn * 0.06 : steerIn * 0.04) - roll) * Math.min(1, 14 * dt);
+    pitch += (sp.pitch - pitch) * Math.min(1, 14 * dt);
   } else {
     airTime += dt;
     const airSpinNow = tune.airSpin * curveMul("airSpin", airTime / 1.5) * 3.2;
@@ -676,6 +845,10 @@ function step(dt: number) {
     if (down("KeyF")) pitchVel += airSpinNow * dt;
     rollVel *= Math.exp(-0.7 * dt); pitchVel *= Math.exp(-0.7 * dt);
     roll += rollVel * dt; pitch += pitchVel * dt;
+    if (!down("KeyQ", "KeyE", "KeyR", "KeyF") && Math.abs(pitch) < 1.4 && Math.abs(roll) < 1.4) {
+      pitch += (0 - pitch) * Math.min(1, 0.55 * dt);
+      roll += (0 - roll) * Math.min(1, 0.55 * dt);
+    }
     yaw += yawVel * dt; // spin carries into the air
     // Jump curve = gravity multiplier over hold time while Space is held and
     // rising. Dip it mid-curve for hang time. Letting go early = heavier
@@ -686,34 +859,68 @@ function step(dt: number) {
     vel.y -= gravity * dt;
   }
 
-  const prevGround = groundHeight(pos.x, pos.z);
+  const wasGrounded = grounded || jumped;
+  const prevX = pos.x, prevZ = pos.z;
+  const prevRamp = rampHeightAt(pos.x, pos.z);
   pos.addScaledVector(vel, dt);
-  const gh = groundHeight(pos.x, pos.z);
-  if (pos.y <= gh) {
-    if (!grounded && airTime > 0.15) {
-      // Landing: near a full roll/flip counts as landed on the wheels.
-      // Way off = overturned — scrub speed and stay on the roof/side as
-      // landed until R flips the car back. No auto-reset.
+  let gh = groundHeight(pos.x, pos.z);
+  // Ramp backs/sides are cliffs, not slopes: don't teleport up them.
+  if (wasGrounded && !jumped && rampHeightAt(pos.x, pos.z) - prevRamp > 1.2) {
+    pos.x = prevX; pos.z = prevZ;
+    vel.x *= 0.3; vel.z *= 0.3;
+    gh = groundHeight(pos.x, pos.z);
+  }
+  if (wasGrounded && !jumped) {
+    if (gh < pos.y - 0.4) {
+      // Ground fell away — ramp lip or crest. Keep the tangent velocity
+      // the slope gave you; that's the airtime.
+      grounded = false; airTime = 0;
+    } else {
+      pos.y = gh;
+      grounded = true;
+      // Bowl lip: slope near-vertical and still moving up fast = launch
+      // before the rim flattens your velocity. Slow = you stay on the
+      // wall and gravity slides you back down.
+      const n = groundNormal(pos.x, pos.z);
+      if (Math.acos(THREE.MathUtils.clamp(n.y, -1, 1)) > 1.25 && vel.y > 5) {
+        // Vert lip, faked like a skate bowl: the lip throws you up, not
+        // out. Outward velocity dies, you get a nudge back into the bowl,
+        // and vertical keeps a bit over half — full speed into the wall
+        // would otherwise sail clean over the rim and land in the void.
+        const r = Math.hypot(pos.x, pos.z) || 1;
+        const rx = pos.x / r, rz = pos.z / r;
+        const vr = vel.x * rx + vel.z * rz;
+        vel.x -= vr * rx + 2 * rx;
+        vel.z -= vr * rz + 2 * rz;
+        vel.y *= 0.62;
+        grounded = false; airTime = 0;
+      }
+    }
+  } else if (pos.y <= gh && vel.y < 2) {
+    // Landing (not while rising through a slope after a jump/launch).
+    if (airTime > 0.15) {
+      // Near the slope's own pitch/roll counts as landed on the wheels —
+      // landing back on the bowl wall aligned with it is a landing, not
+      // a crash. Way off = overturned, stays that way until R.
+      const sp = slopePitchRoll(pos.x, pos.z);
       const off = (a: number) => Math.abs(((a + Math.PI) % (Math.PI * 2)) - Math.PI);
       const norm = (a: number) => ((a + Math.PI) % (Math.PI * 2) + Math.PI * 2) % (Math.PI * 2) - Math.PI;
-      if (off(pitch) < 0.9 && off(roll) < 0.9) { pitch = roll = 0; overturned = false; }
-      else {
+      if (off(pitch - sp.pitch) < 0.9 && off(roll - sp.roll) < 0.9) {
+        pitch = sp.pitch; roll = sp.roll; overturned = false;
+      } else {
         vel.x *= 0.45; vel.z *= 0.45;
         pitch = norm(pitch); roll = norm(roll);
         overturned = true;
       }
       pitchVel = rollVel = 0;
     }
-    // Leaving the ramp lip at speed launches the car.
-    if (grounded && prevGround > 1 && gh === 0 && vel.y <= 0) {
-      vel.y = speed * (RAMP.height / (RAMP.z1 - RAMP.z0)) * 0.85;
-      grounded = false; airTime = 0; overturned = false;
-    } else {
-      pos.y = gh;
-      if (vel.y < 0) vel.y = 0;
-      grounded = true;
-    }
-  } else if (pos.y > gh + 0.05) {
+    pos.y = gh;
+    // Kill the into-ground part of velocity, keep the along-slope part —
+    // landing on the wall turns into sliding/riding down it.
+    const n = groundNormal(pos.x, pos.z);
+    if (vel.dot(n) < 0) vel.addScaledVector(n, -vel.dot(n));
+    grounded = true;
+  } else {
     grounded = false;
   }
   if (down("KeyT")) reset();
@@ -750,6 +957,13 @@ const camLookPoint = new THREE.Vector3();
   const v = new THREE.Vector3(pos.x, pos.y + 0.7, pos.z).project(camera);
   return [v.x, v.y];
 };
+(window as unknown as { __state: () => unknown }).__state = () => ({
+  x: pos.x, y: pos.y, z: pos.z, vx: vel.x, vy: vel.y, vz: vel.z,
+  yaw, pitch, roll, grounded, overturned,
+  r: Math.hypot(pos.x, pos.z), gh: groundHeight(pos.x, pos.z),
+});
+(window as unknown as { __teleport: (x: number, z: number, y: number) => void }).__teleport =
+  (x, z, y) => { pos.set(x, groundHeight(x, z), z); vel.set(0, 0, 0); yaw = y; yawVel = 0; pitch = roll = 0; overturned = false; grounded = true; };
 (window as unknown as { __camPitch: () => number }).__camPitch = () => {
   const d = camera.getWorldDirection(new THREE.Vector3());
   return THREE.MathUtils.radToDeg(Math.asin(-d.y)); // degrees looking down
@@ -829,7 +1043,7 @@ function frame() {
     camPos.x = pos.x + (dx / horiz) * banded;
     camPos.z = pos.z + (dz / horiz) * banded;
   }
-  camPos.y = Math.max(camPos.y, 1.1); // never under the lot
+  camPos.y = Math.max(camPos.y, groundHeight(camPos.x, camPos.z) + 1.1); // never under the bowl
   camera.position.copy(camPos);
   // Aim at the car itself, not the ground ahead of it. Velocity
   // lookahead only nudges the

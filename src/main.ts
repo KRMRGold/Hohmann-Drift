@@ -1,7 +1,7 @@
 import * as THREE from "three";
 import "./style.css";
 
-// hohmanndrift v0.5.0 — movement prototype.
+// hohmanndrift v0.5.1 — movement prototype.
 // The whole point: drift into a turn and keep going, into a spin, out the
 // other side still moving. Velocity, facing, grip and rotation are separate
 // dials on purpose — real tire physics fights that move, so we fake it.
@@ -193,10 +193,31 @@ const CAMERA_SLIDERS: [keyof Tuning, string, number, number, number][] = [
 ];
 
 // --- scene ---------------------------------------------------------------
-const renderer = new THREE.WebGLRenderer({ antialias: true });
-renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+// Graphics prefs live apart from tuning: they're about this machine, not
+// the car's feel. Render scale is the big FPS lever (fill rate) — capped
+// at 1.5 by default instead of 2, which is 44% fewer pixels on a retina /
+// scaled display for a barely-visible softness. Slider in Graphics.
+type Graphics = { renderScale: number; shadows: boolean };
+const GRAPHICS_KEY = "hohmanndrift-graphics-v1";
+const graphics: Graphics = { renderScale: Math.min(devicePixelRatio, 1.5), shadows: true };
+try {
+  const saved = JSON.parse(localStorage.getItem(GRAPHICS_KEY) ?? "{}") as Partial<Graphics>;
+  if (typeof saved.renderScale === "number" && saved.renderScale >= 0.5 && saved.renderScale <= 2)
+    graphics.renderScale = saved.renderScale;
+  if (typeof saved.shadows === "boolean") graphics.shadows = saved.shadows;
+} catch { /* defaults */ }
+const persistGraphics = () => {
+  try { localStorage.setItem(GRAPHICS_KEY, JSON.stringify(graphics)); } catch { /* session only */ }
+};
+const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: "high-performance" });
+renderer.setPixelRatio(graphics.renderScale);
 renderer.setSize(innerWidth, innerHeight);
 renderer.shadowMap.enabled = true;
+// The sun follows the car, which used to re-render the whole shadow map
+// every frame. Now it snaps to a 4-unit grid and the map only re-renders
+// when the snapped center moves (or the arena/car rebuilds).
+renderer.shadowMap.autoUpdate = false;
+renderer.shadowMap.needsUpdate = true;
 document.getElementById("app")!.appendChild(renderer.domElement);
 
 const scene = new THREE.Scene();
@@ -207,8 +228,8 @@ const camera = new THREE.PerspectiveCamera(62, innerWidth / innerHeight, 0.1, 60
 scene.add(new THREE.HemisphereLight(0xbdd0ff, 0x2a2135, 1.1));
 const sun = new THREE.DirectionalLight(0xffd9b0, 2.2);
 sun.position.set(40, 60, -30);
-sun.castShadow = true;
-sun.shadow.mapSize.set(2048, 2048);
+sun.castShadow = graphics.shadows;
+sun.shadow.mapSize.set(1024, 1024);
 sun.shadow.camera.left = sun.shadow.camera.bottom = -60;
 sun.shadow.camera.right = sun.shadow.camera.top = 60;
 scene.add(sun, sun.target);
@@ -272,11 +293,11 @@ function groundNormal(x: number, z: number): THREE.Vector3 {
 // Distant apron so the bowl doesn't float in void.
 const apron = new THREE.Mesh(
   new THREE.PlaneGeometry(1400, 1400),
-  new THREE.MeshStandardMaterial({ color: 0x1d2242, roughness: 1 }),
+  new THREE.MeshLambertMaterial({ color: 0x1d2242 }),
 );
 apron.rotation.x = -Math.PI / 2;
 apron.position.y = -0.08;
-apron.receiveShadow = true;
+// apron doesn't receive shadows: huge screen area, fogged out anyway
 scene.add(apron);
 
 let arenaGroup: THREE.Group | null = null;
@@ -322,7 +343,7 @@ function buildArena() {
   bowlGeo.setIndex(idx);
   bowlGeo.computeVertexNormals();
   const bowl = new THREE.Mesh(bowlGeo,
-    new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 1 }));
+    new THREE.MeshLambertMaterial({ vertexColors: true }));
   bowl.receiveShadow = true;
   arenaGroup.add(bowl);
 
@@ -343,7 +364,7 @@ function buildArena() {
   arenaGroup.add(ringsLine);
 
   // Ramp meshes from the same profile the heightfield uses.
-  const rampMat = new THREE.MeshStandardMaterial({ color: 0x8a2be2, roughness: 0.8, side: THREE.DoubleSide });
+  const rampMat = new THREE.MeshLambertMaterial({ color: 0x8a2be2, side: THREE.DoubleSide });
   for (const r of RAMPS) {
     const segs = 14, rp: number[] = [], ri: number[] = [];
     for (let i = 0; i <= segs; i++) {
@@ -373,19 +394,20 @@ function buildArena() {
     arenaGroup.add(mesh);
   }
   scene.add(arenaGroup);
+  renderer.shadowMap.needsUpdate = true;
 }
 buildArena();
 
 // Playground bits: cones to slalom, blocks to aim at. (No physics on
 // these yet — drive through them; that's a later pass.)
-const coneMat = new THREE.MeshStandardMaterial({ color: 0xff6a2a, roughness: 0.7 });
+const coneMat = new THREE.MeshLambertMaterial({ color: 0xff6a2a });
 for (let i = 0; i < 14; i++) {
   const cone = new THREE.Mesh(new THREE.ConeGeometry(0.45, 1.1, 12), coneMat);
   cone.position.set((i % 2 ? 6 : -6), 0.55, 25 + i * 6);
   cone.castShadow = true;
   scene.add(cone);
 }
-const blockMat = new THREE.MeshStandardMaterial({ color: 0x39406e, roughness: 0.9 });
+const blockMat = new THREE.MeshLambertMaterial({ color: 0x39406e });
 for (const [x, z, s] of [[-28, 40, 6], [30, 70, 8], [-35, -30, 7], [26, -45, 5], [-60, -60, 9], [65, 30, 7]] as const) {
   const b = new THREE.Mesh(new THREE.BoxGeometry(s, s, s), blockMat);
   b.position.set(x, s / 2, z);
@@ -432,7 +454,7 @@ function buildCar() {
   body.add(box(W * 0.85, 0.16, 0.06, 0xff2222, 0, 0.66, -half - 0.01, 0xff2222)); // taillight
   wheelRadius = 0.42 * tune.wheelSize;
   const wheelGeo = new THREE.CylinderGeometry(wheelRadius, wheelRadius, 0.36, 18);
-  const wheelMat = new THREE.MeshStandardMaterial({ color: 0x0c0c10, roughness: 0.9 });
+  const wheelMat = new THREE.MeshLambertMaterial({ color: 0x0c0c10 });
   for (const [x, z] of [[-W / 2 + 0.05, front - 0.75], [W / 2 - 0.05, front - 0.75], [-W / 2 + 0.05, -half + 0.75], [W / 2 - 0.05, -half + 0.75]] as const) {
     const pivot = new THREE.Group();
     pivot.position.set(x, wheelRadius, z);
@@ -448,6 +470,7 @@ function buildCar() {
 }
 buildCar();
 scene.add(car);
+renderer.shadowMap.needsUpdate = true;
 
 // --- state ---------------------------------------------------------------
 const pos = new THREE.Vector3(0, 0, -12);
@@ -478,12 +501,17 @@ function reset() {
 // Flip back onto the wheels where you are: same spot, same heading, keep
 // whatever speed you still have, small hop so it reads as a flip not a snap.
 // Pitch/roll that align the body to the slope under the car, in car frame.
+// Reused result object: called several times per physics substep, and
+// every caller reads it immediately, so no per-call allocation.
+const _slope = { pitch: 0, roll: 0 };
 function slopePitchRoll(x: number, z: number): { pitch: number; roll: number } {
   const n = groundNormal(x, z);
   const gx = -n.x / n.y, gz = -n.z / n.y; // height gradient
   const slopeFwd = gx * Math.sin(yaw) + gz * Math.cos(yaw);
   const slopeSide = gx * Math.cos(yaw) - gz * Math.sin(yaw);
-  return { pitch: -Math.atan(slopeFwd), roll: Math.atan(slopeSide) };
+  _slope.pitch = -Math.atan(slopeFwd);
+  _slope.roll = Math.atan(slopeSide);
+  return _slope;
 }
 
 function flipUpright() {
@@ -493,6 +521,17 @@ function flipUpright() {
   vel.y = 3;
   grounded = false;
   airTime = 0;
+}
+
+// Coalesced rebuilds for slider drags (see input.oninput).
+const rebuildQueued = { car: false, arena: false };
+function queueRebuild(which: "car" | "arena") {
+  if (rebuildQueued[which]) return;
+  rebuildQueued[which] = true;
+  requestAnimationFrame(() => {
+    rebuildQueued[which] = false;
+    if (which === "car") buildCar(); else buildArena();
+  });
 }
 
 // --- inspector -----------------------------------------------------------
@@ -703,7 +742,14 @@ function refreshSliders() {
     lab.appendChild(out);
     const input = document.createElement("input");
     input.type = "range"; input.min = String(min); input.max = String(max); input.step = String(step);
-    input.oninput = () => { tune[key] = Number(input.value); if (list === SHAPE_SLIDERS) buildCar(); if (list === ARENA_SLIDERS) buildArena(); refreshSliders(); };
+    input.oninput = () => {
+      tune[key] = Number(input.value);
+      // Rebuilding geometry on every input tick hitches while dragging;
+      // coalesce to at most one rebuild per frame.
+      if (list === SHAPE_SLIDERS) queueRebuild("car");
+      if (list === ARENA_SLIDERS) queueRebuild("arena");
+      refreshSliders();
+    };
     const resetBtn = document.createElement("button");
     resetBtn.className = "mini"; resetBtn.textContent = "↺";
     resetBtn.title = `Reset ${label} to your default`;
@@ -738,6 +784,48 @@ function refreshSliders() {
   addSliders(SLIDERS, "Driving", "driving", true);
   addSliders(ARENA_SLIDERS, "Arena — bowl + ramps", "arena", false);
   addSliders(CAMERA_SLIDERS, "Camera", "camera", false);
+  {
+    const body = makeSection("graphics", "Graphics — FPS", false);
+    const row = document.createElement("div");
+    row.className = "row";
+    const lab = document.createElement("label");
+    lab.textContent = "Render scale (lower = more FPS)";
+    const out = document.createElement("output");
+    out.textContent = graphics.renderScale.toFixed(2).replace(/\.?0+$/, "");
+    lab.appendChild(out);
+    const input = document.createElement("input");
+    input.type = "range"; input.min = "0.5"; input.max = "2"; input.step = "0.05";
+    input.value = String(graphics.renderScale);
+    const applyScale = () => {
+      graphics.renderScale = Number(input.value);
+      out.textContent = graphics.renderScale.toFixed(2).replace(/\.?0+$/, "");
+      renderer.setPixelRatio(graphics.renderScale);
+      renderer.setSize(innerWidth, innerHeight);
+      persistGraphics();
+    };
+    input.oninput = applyScale;
+    const resetBtn = document.createElement("button");
+    resetBtn.className = "mini"; resetBtn.textContent = "↺";
+    resetBtn.title = "Reset render scale to the default cap";
+    resetBtn.onclick = () => {
+      graphics.renderScale = Math.min(devicePixelRatio, 1.5);
+      input.value = String(graphics.renderScale);
+      applyScale();
+    };
+    row.append(lab, input, resetBtn);
+    const shadowRow = document.createElement("label");
+    shadowRow.className = "check-row";
+    const shadowBox = document.createElement("input");
+    shadowBox.type = "checkbox"; shadowBox.checked = graphics.shadows;
+    shadowBox.onchange = () => {
+      graphics.shadows = shadowBox.checked;
+      sun.castShadow = graphics.shadows;
+      renderer.shadowMap.needsUpdate = true;
+      persistGraphics();
+    };
+    shadowRow.append(shadowBox, document.createTextNode(" Shadows"));
+    body.append(row, shadowRow);
+  }
   const exp = document.createElement("button");
   exp.textContent = "Export settings JSON";
   exp.onclick = async () => {
@@ -931,6 +1019,8 @@ const stats = document.getElementById("stats")!;
 const speedEl = document.getElementById("speed")!;
 const clock = new THREE.Clock();
 let fpsFrames = 0, fpsTime = 0, fps = 0;
+let lastSunCx = NaN, lastSunCz = NaN;
+let lastStats = "", lastSpeed = -1;
 const camTarget = new THREE.Vector3();
 // Spring chase camera state. An anchor point sits behind the car at the
 // desired distance/height; the camera is a spring chasing that anchor
@@ -1080,13 +1170,24 @@ function frame() {
   camera.lookAt(camLookPoint);
   const targetFov = 62 + tune.fovKick * curveMul("fovKick", camSpeedFrac) * camSpeedFrac;
   if (Math.abs(camera.fov - targetFov) > 0.05) { camera.fov += (targetFov - camera.fov) * damp(1.2); camera.updateProjectionMatrix(); }
-  sun.position.set(pos.x + 40, 60, pos.z - 30);
-  sun.target.position.copy(pos);
+  // Sun snaps to a 4-unit grid around the car; shadow map re-renders only
+  // when the snapped center actually moves (see shadowMap.autoUpdate).
+  const sunCx = Math.round(pos.x / 4) * 4, sunCz = Math.round(pos.z / 4) * 4;
+  if (sunCx !== lastSunCx || sunCz !== lastSunCz) {
+    lastSunCx = sunCx; lastSunCz = sunCz;
+    sun.position.set(sunCx + 40, 60, sunCz - 30);
+    sun.target.position.set(sunCx, 0, sunCz);
+    renderer.shadowMap.needsUpdate = true;
+  }
 
   fpsFrames++; fpsTime += dt;
   if (fpsTime >= 0.5) { fps = Math.round(fpsFrames / fpsTime); fpsFrames = 0; fpsTime = 0; }
-  stats.textContent = `${fps} fps · drift ${Math.round(THREE.MathUtils.radToDeg(driftAngle))}°${grounded ? "" : " · air"}${overturned ? " · overturned — R to flip" : ""}`;
-  speedEl.textContent = String(Math.round(speed * 3.6));
+  // DOM writes only when the text actually changes — writing textContent
+  // every frame forces style/layout work for nothing.
+  const statsText = `${fps} fps · drift ${Math.round(THREE.MathUtils.radToDeg(driftAngle))}°${grounded ? "" : " · air"}${overturned ? " · overturned — R to flip" : ""}`;
+  if (statsText !== lastStats) { lastStats = statsText; stats.textContent = statsText; }
+  const speedKmh = Math.round(speed * 3.6);
+  if (speedKmh !== lastSpeed) { lastSpeed = speedKmh; speedEl.textContent = String(speedKmh); }
   renderer.render(scene, camera);
 }
 camera.position.set(0, 5, -24);

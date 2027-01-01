@@ -21,7 +21,7 @@ npm run dev
 - WASD / arrows — drive
 - Shift — handbrake. Hold it and steer and the drift keeps rotating into a spin. Let go to catch grip facing the new way.
 - Space — jump
-- Q / E — barrel roll in the air
+- Q / E — barrel roll left / right in the air
 - R / F — front flip / backflip in the air
 - R — flip back upright when overturned (landing on the roof doesn't auto-reset)
 - T — reset

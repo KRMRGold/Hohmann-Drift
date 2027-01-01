@@ -1,7 +1,7 @@
 import * as THREE from "three";
 import "./style.css";
 
-// hohmanndrift v0.11.0 — movement prototype.
+// hohmanndrift v0.11.1 — movement prototype.
 // The whole point: drift into a turn and keep going, into a spin, out the
 // other side still moving. Velocity, facing, grip and rotation are separate
 // dials on purpose — real tire physics fights that move, so we fake it.
@@ -35,8 +35,8 @@ const DEFAULTS: Tuning = {
   steer: 2.15, driftTurn: 3.95, spin: 4.1, jump: 13.75,
   airSpin: 8.5, airLevel: 3, landingForgive: 2, weight: 4, camDist: 8.5, camHeight: 4.2, fovKick: 0,
   ...CAM,
-  nose: 2.6, bodyLength: 4.95, bodyWidth: 2.8, bodyHeight: 1.8,
-  cabinPos: 0.45, cabinSize: 1.35, wheelSize: 1.3,
+  nose: 2.6, bodyLength: 4.95, bodyWidth: 3.4, bodyHeight: 2,
+  cabinPos: 0.45, cabinSize: 1.3, wheelSize: 1.3,
   // Bowl arena: flat radius, lip height, steepness (wall run = height /
   // steepness), ramp lip height. Arena sliders rebuild the bowl live.
   // Alex maxed all four 2026-12-31; 2027-01-01 everything spread out
@@ -81,7 +81,8 @@ type SavedDefault = { tuning: Tuning; curves: Record<CurveKey, Pt[]> };
 // the game actually starts at the values above. Setups are untouched.
 // v3: bigger spread-out arena + sun defaults supersede the old save.
 // v4: closer/lower chase framing (car bigger on screen) supersedes it.
-const DEFAULT_KEY = "hohmanndrift-default-v4";
+// v5: wider/taller body handback (3.4/2, cabin 1.3) supersedes it.
+const DEFAULT_KEY = "hohmanndrift-default-v5";
 const cloneCurves = (src: Record<CurveKey, Pt[]>): Record<CurveKey, Pt[]> =>
   Object.fromEntries(
     (Object.keys(CURVE_X) as CurveKey[]).map((k) => [k, src[k].map((p) => [...p] as Pt)]),
@@ -172,7 +173,7 @@ type SliderDef = [keyof Tuning, string, number, number, number, string];
 const SHAPE_SLIDERS: SliderDef[] = [
   ["nose", "Nose length", 0, 3.4, 0.05, "How far the hood stretches out front."],
   ["bodyLength", "Body length", 3.4, 6.4, 0.05, "Overall length of the car body."],
-  ["bodyWidth", "Body width", 1.4, 3.4, 0.05, "How wide the car is."],
+  ["bodyWidth", "Body width", 1.4, 4.2, 0.05, "How wide the car is."],
   ["bodyHeight", "Body height", 0.6, 2.4, 0.05, "How tall the body sits."],
   ["cabinPos", "Cabin position", -1.6, 0.9, 0.05, "Slides the cabin forward or back."],
   ["cabinSize", "Cabin size", 0.6, 1.6, 0.05, "How big the cabin is."],
@@ -1638,8 +1639,9 @@ function stepInner(dt: number) {
   } else {
     airTime += dt;
     const airSpinNow = tune.airSpin * curveMul("airSpin", airTime / 1.5) * 3.2;
-    if (down("KeyQ")) rollVel += airSpinNow * dt;
-    if (down("KeyE")) rollVel -= airSpinNow * dt;
+    // Q rolls left, E rolls right (Alex: they were backwards).
+    if (down("KeyQ")) rollVel -= airSpinNow * dt;
+    if (down("KeyE")) rollVel += airSpinNow * dt;
     if (down("KeyR")) pitchVel -= airSpinNow * dt;
     if (down("KeyF")) pitchVel += airSpinNow * dt;
     // Landing forgiveness, part 1: wheels-down magnetism in the air.

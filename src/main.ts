@@ -1,7 +1,7 @@
 import * as THREE from "three";
 import "./style.css";
 
-// hohmanndrift v0.4.5 — movement prototype.
+// hohmanndrift v0.4.6 — movement prototype.
 // The whole point: drift into a turn and keep going, into a spin, out the
 // other side still moving. Velocity, facing, grip and rotation are separate
 // dials on purpose — real tire physics fights that move, so we fake it.
@@ -11,7 +11,7 @@ type Tuning = {
   steer: number; driftTurn: number; spin: number; jump: number;
   airSpin: number; weight: number; camDist: number; camHeight: number; fovKick: number;
   camSpeedZoom: number; camMinDist: number; camSpinPull: number; camSmooth: number;
-  camSpring: number; camDamping: number; camLookahead: number; camLookHeight: number;
+  camSpring: number; camDamping: number; camLookahead: number; camPitch: number;
   nose: number; bodyLength: number; bodyWidth: number; bodyHeight: number;
   cabinPos: number; cabinSize: number; wheelSize: number;
 };
@@ -21,7 +21,7 @@ const CAM = {
   camSpeedZoom: 1, camMinDist: 8, camSpinPull: 1, camSmooth: 1,
   // Spring chase: stiffness is the spring constant (omega = sqrt of it),
   // damping 1 = critically damped (fastest settle, no overshoot).
-  camSpring: 45, camDamping: 1, camLookahead: 0.1, camLookHeight: 2,
+  camSpring: 45, camDamping: 1, camLookahead: 0.1, camPitch: 17,
 };
 
 // Alex's handback 2026-12-30 — still feeling it out, not locked. These are
@@ -42,12 +42,12 @@ const tune: Tuning = { ...DEFAULTS };
 // angle, air time...), y multiplies the slider value. Flat at 1 = slider
 // behaves exactly as before. Shape sliders don't get graphs.
 type CurveKey = "engine" | "accel" | "grip" | "driftGrip" | "steer" | "driftTurn"
-  | "spin" | "jump" | "airSpin" | "weight" | "camDist" | "camHeight" | "fovKick";
+  | "spin" | "jump" | "airSpin" | "weight" | "camDist" | "camHeight" | "fovKick" | "camPitch";
 const CURVE_X: Record<CurveKey, string> = {
   engine: "speed", accel: "speed", grip: "speed", driftGrip: "drift angle",
   steer: "speed", driftTurn: "speed", spin: "drift angle",
   jump: "hold time (gravity ×)", airSpin: "air time", weight: "speed",
-  camDist: "speed", camHeight: "speed", fovKick: "speed",
+  camDist: "speed", camHeight: "speed", fovKick: "speed", camPitch: "speed",
 };
 type Pt = [number, number];
 const flatCurve = (): Pt[] => [[0, 1], [1, 1]];
@@ -179,7 +179,7 @@ const CAMERA_SLIDERS: [keyof Tuning, string, number, number, number][] = [
   ["camSpring", "Camera spring stiffness", 2, 140, 1],
   ["camDamping", "Camera spring damping (1 = critical)", 0.3, 1.8, 0.05],
   ["camLookahead", "Camera lookahead (velocity)", 0, 0.6, 0.02],
-  ["camLookHeight", "Camera look height (aim above car)", 0, 4, 0.1],
+  ["camPitch", "Camera pitch (degrees down)", 0, 40, 0.5],
 ];
 
 // --- scene ---------------------------------------------------------------
@@ -739,7 +739,7 @@ let camSpeedFrac = 0, camSpinAmt = 0;
 const camPos = new THREE.Vector3();
 const camVel = new THREE.Vector3();
 const camAnchor = new THREE.Vector3();
-const camLookState = new THREE.Vector3();
+const camLookOffset = new THREE.Vector3();
 const camLookPoint = new THREE.Vector3();
 // Tiny hooks so headless tests can read camera distance/lag/framing.
 (window as unknown as { __camDist: () => number }).__camDist = () =>
@@ -785,12 +785,12 @@ function frame() {
     camPos.set(pos.x - Math.sin(camYaw) * camDistState, pos.y + camHeightState,
       pos.z - Math.cos(camYaw) * camDistState);
     camVel.set(0, 0, 0);
-    camLookState.set(pos.x, pos.y + tune.camLookHeight, pos.z);
+    camLookOffset.set(0, 0, 0);
   }
   // Anchor heading follows the car with lag, so in a spin the anchor (and
   // camera) stay put while the car rotates inside the frame.
   const yawErr = Math.atan2(Math.sin(yaw - camYaw), Math.cos(yaw - camYaw));
-  camYaw += yawErr * damp(2.6);
+  camYaw += yawErr * damp(3.6);
   camDistState += (desiredDist - camDistState) * damp(0.45);
   camHeightState += (desiredHeight - camHeightState) * damp(0.9);
   camAnchor.set(
@@ -831,10 +831,8 @@ function frame() {
   }
   camPos.y = Math.max(camPos.y, 1.1); // never under the lot
   camera.position.copy(camPos);
-  // Aim at the car itself, not the ground ahead of it. The aim point is
-  // anchored to the car at camLookHeight above it (default 2: above the
-  // roof, which flattens the pitch from the high camera so you're looking
-  // at the car, not down at the lot). Velocity lookahead only nudges the
+  // Aim at the car itself, not the ground ahead of it. Velocity
+  // lookahead only nudges the
   // aim a little along where the car is going — capped tight at 3.5 so
   // at speed the car stays near frame center instead of dropping low
   // while the camera stares at empty ground in front of it. Horizon
@@ -842,19 +840,25 @@ function frame() {
   tmp.copy(vel).multiplyScalar(tune.camLookahead);
   tmp.y = 0;
   if (tmp.length() > 3.5) tmp.setLength(3.5);
-  camTarget.set(pos.x + tmp.x, pos.y + tune.camLookHeight, pos.z + tmp.z);
-  camLookState.lerp(camTarget, damp(6));
+  // Smooth only the lookahead OFFSET, never the world-space aim point:
+  // lerping the aim point itself trails it velocity/rate behind the car
+  // (~15 units at speed), so in a turn the camera stared at where the
+  // car had been and the car drove out of frame. Offset smoothing is
+  // the same relative-damping trick the spring uses — no trail.
+  camLookOffset.lerp(tmp, damp(6));
+  camTarget.set(pos.x + camLookOffset.x, pos.y, pos.z + camLookOffset.z);
   // Pitch lock: the camera must not tilt down (or up) just because the
   // car started moving. Spring lag, lookahead and the distance band all
   // move the aim point around, and aiming straight at it turned that
   // into pitch change on every accel. So the final look point keeps the
   // aim's x/z (car stays centered) but its height is derived from one
-  // fixed pitch angle — the stopped geometry, camHeight over camDist
-  // down to the look height. Pitch is now identical stopped, cruising,
-  // braking and spinning; only the sliders change it.
-  const pitchAngle = Math.atan2(
-    Math.max(tune.camHeight - tune.camLookHeight, 0), Math.max(tune.camDist, 1));
-  camLookPoint.copy(camLookState);
+  // fixed pitch angle — the Camera pitch slider (degrees down, default
+  // 17), shaped by its curve vs speed (flat 1x = constant). Pitch is
+  // identical stopped, cruising, braking and spinning unless Alex
+  // bends that curve on purpose.
+  const pitchAngle = THREE.MathUtils.degToRad(
+    tune.camPitch * curveMul("camPitch", camSpeedFrac));
+  camLookPoint.copy(camTarget);
   const lookHoriz = Math.hypot(camLookPoint.x - camera.position.x,
     camLookPoint.z - camera.position.z);
   camLookPoint.y = camera.position.y - Math.tan(pitchAngle) * lookHoriz;

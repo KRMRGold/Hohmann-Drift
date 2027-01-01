@@ -1,7 +1,7 @@
 import * as THREE from "three";
 import "./style.css";
 
-// hohmanndrift v0.4.3 — movement prototype.
+// hohmanndrift v0.4.5 — movement prototype.
 // The whole point: drift into a turn and keep going, into a spin, out the
 // other side still moving. Velocity, facing, grip and rotation are separate
 // dials on purpose — real tire physics fights that move, so we fake it.
@@ -11,7 +11,7 @@ type Tuning = {
   steer: number; driftTurn: number; spin: number; jump: number;
   airSpin: number; weight: number; camDist: number; camHeight: number; fovKick: number;
   camSpeedZoom: number; camMinDist: number; camSpinPull: number; camSmooth: number;
-  camSpring: number; camDamping: number; camLookahead: number;
+  camSpring: number; camDamping: number; camLookahead: number; camLookHeight: number;
   nose: number; bodyLength: number; bodyWidth: number; bodyHeight: number;
   cabinPos: number; cabinSize: number; wheelSize: number;
 };
@@ -21,7 +21,7 @@ const CAM = {
   camSpeedZoom: 1, camMinDist: 8, camSpinPull: 1, camSmooth: 1,
   // Spring chase: stiffness is the spring constant (omega = sqrt of it),
   // damping 1 = critically damped (fastest settle, no overshoot).
-  camSpring: 45, camDamping: 1, camLookahead: 0.18,
+  camSpring: 45, camDamping: 1, camLookahead: 0.1, camLookHeight: 2,
 };
 
 // Alex's handback 2026-12-30 — still feeling it out, not locked. These are
@@ -179,6 +179,7 @@ const CAMERA_SLIDERS: [keyof Tuning, string, number, number, number][] = [
   ["camSpring", "Camera spring stiffness", 2, 140, 1],
   ["camDamping", "Camera spring damping (1 = critical)", 0.3, 1.8, 0.05],
   ["camLookahead", "Camera lookahead (velocity)", 0, 0.6, 0.02],
+  ["camLookHeight", "Camera look height (aim above car)", 0, 4, 0.1],
 ];
 
 // --- scene ---------------------------------------------------------------
@@ -739,11 +740,20 @@ const camPos = new THREE.Vector3();
 const camVel = new THREE.Vector3();
 const camAnchor = new THREE.Vector3();
 const camLookState = new THREE.Vector3();
-// Tiny hook so headless tests can read the actual camera distance and lag.
+const camLookPoint = new THREE.Vector3();
+// Tiny hooks so headless tests can read camera distance/lag/framing.
 (window as unknown as { __camDist: () => number }).__camDist = () =>
   Math.hypot(camera.position.x - pos.x, camera.position.z - pos.z);
 (window as unknown as { __camYawErr: () => number }).__camYawErr = () =>
   Math.atan2(Math.sin(yaw - camYaw), Math.cos(yaw - camYaw));
+(window as unknown as { __carScreen: () => [number, number] }).__carScreen = () => {
+  const v = new THREE.Vector3(pos.x, pos.y + 0.7, pos.z).project(camera);
+  return [v.x, v.y];
+};
+(window as unknown as { __camPitch: () => number }).__camPitch = () => {
+  const d = camera.getWorldDirection(new THREE.Vector3());
+  return THREE.MathUtils.radToDeg(Math.asin(-d.y)); // degrees looking down
+};
 
 function frame() {
   requestAnimationFrame(frame);
@@ -775,7 +785,7 @@ function frame() {
     camPos.set(pos.x - Math.sin(camYaw) * camDistState, pos.y + camHeightState,
       pos.z - Math.cos(camYaw) * camDistState);
     camVel.set(0, 0, 0);
-    camLookState.set(pos.x, pos.y + 1.2, pos.z);
+    camLookState.set(pos.x, pos.y + tune.camLookHeight, pos.z);
   }
   // Anchor heading follows the car with lag, so in a spin the anchor (and
   // camera) stay put while the car rotates inside the frame.
@@ -821,16 +831,35 @@ function frame() {
   }
   camPos.y = Math.max(camPos.y, 1.1); // never under the lot
   camera.position.copy(camPos);
-  // Velocity lookahead: aim ahead of the car along where it's actually
-  // going (capped), smoothed so the aim point doesn't jitter. Horizon
+  // Aim at the car itself, not the ground ahead of it. The aim point is
+  // anchored to the car at camLookHeight above it (default 2: above the
+  // roof, which flattens the pitch from the high camera so you're looking
+  // at the car, not down at the lot). Velocity lookahead only nudges the
+  // aim a little along where the car is going — capped tight at 3.5 so
+  // at speed the car stays near frame center instead of dropping low
+  // while the camera stares at empty ground in front of it. Horizon
   // stays level — up is always world up, however the car rolls/flips.
   tmp.copy(vel).multiplyScalar(tune.camLookahead);
   tmp.y = 0;
-  if (tmp.length() > 10) tmp.setLength(10);
-  camTarget.set(pos.x + tmp.x, pos.y + 1.2, pos.z + tmp.z);
+  if (tmp.length() > 3.5) tmp.setLength(3.5);
+  camTarget.set(pos.x + tmp.x, pos.y + tune.camLookHeight, pos.z + tmp.z);
   camLookState.lerp(camTarget, damp(6));
+  // Pitch lock: the camera must not tilt down (or up) just because the
+  // car started moving. Spring lag, lookahead and the distance band all
+  // move the aim point around, and aiming straight at it turned that
+  // into pitch change on every accel. So the final look point keeps the
+  // aim's x/z (car stays centered) but its height is derived from one
+  // fixed pitch angle — the stopped geometry, camHeight over camDist
+  // down to the look height. Pitch is now identical stopped, cruising,
+  // braking and spinning; only the sliders change it.
+  const pitchAngle = Math.atan2(
+    Math.max(tune.camHeight - tune.camLookHeight, 0), Math.max(tune.camDist, 1));
+  camLookPoint.copy(camLookState);
+  const lookHoriz = Math.hypot(camLookPoint.x - camera.position.x,
+    camLookPoint.z - camera.position.z);
+  camLookPoint.y = camera.position.y - Math.tan(pitchAngle) * lookHoriz;
   camera.up.set(0, 1, 0);
-  camera.lookAt(camLookState);
+  camera.lookAt(camLookPoint);
   const targetFov = 62 + tune.fovKick * curveMul("fovKick", camSpeedFrac) * camSpeedFrac;
   if (Math.abs(camera.fov - targetFov) > 0.05) { camera.fov += (targetFov - camera.fov) * damp(1.2); camera.updateProjectionMatrix(); }
   sun.position.set(pos.x + 40, 60, pos.z - 30);

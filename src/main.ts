@@ -1,7 +1,7 @@
 import * as THREE from "three";
 import "./style.css";
 
-// hohmanndrift v0.8.0 — movement prototype.
+// hohmanndrift v0.9.0 — movement prototype.
 // The whole point: drift into a turn and keep going, into a spin, out the
 // other side still moving. Velocity, facing, grip and rotation are separate
 // dials on purpose — real tire physics fights that move, so we fake it.
@@ -15,6 +15,7 @@ type Tuning = {
   nose: number; bodyLength: number; bodyWidth: number; bodyHeight: number;
   cabinPos: number; cabinSize: number; wheelSize: number;
   arenaSize: number; wallHeight: number; wallSteepness: number; rampHeight: number;
+  waterSkip: number; smoke: number; windLines: number;
 };
 // Camera defaults stay near-fixed: speed/spin pullback is a slow drift of
 // a unit or so, not a pump on every throttle or steering input.
@@ -40,6 +41,8 @@ const DEFAULTS: Tuning = {
   // Alex maxed all four 2026-12-31, so these are the defaults and the
   // slider ranges now go past them.
   arenaSize: 180, wallHeight: 30, wallSteepness: 2.2, rampHeight: 8,
+  // Water skip threshold (units/s, ~108 km/h), tire smoke, wind lines.
+  waterSkip: 30, smoke: 1, windLines: 1,
 };
 const tune: Tuning = { ...DEFAULTS };
 
@@ -184,12 +187,15 @@ const SLIDERS: SliderDef[] = [
   ["airLevel", "Air leveling (wheels-down help)", 0, 6, 0.05, "Pulls the car wheels-down in the air. 0 = off."],
   ["landingForgive", "Landing forgiveness", 0, 4, 0.05, "How crooked a landing still counts as landed."],
   ["weight", "Weight (higher = heavier)", 0.5, 8, 0.1, "Heavier = slower to change direction."],
+  ["smoke", "Tire smoke", 0, 3, 0.1, "Smoke off the rear tires while drifting. 0 = off."],
+  ["windLines", "Wind lines at speed", 0, 3, 0.1, "Speed lines rushing past. 0 = off."],
 ];
 const ARENA_SLIDERS: SliderDef[] = [
   ["arenaSize", "Arena size (flat radius)", 60, 260, 5, "Radius of the flat bowl floor."],
   ["wallHeight", "Bowl wall height", 6, 45, 1, "How tall the sloped bowl wall is."],
   ["wallSteepness", "Bowl wall steepness", 0.5, 3.2, 0.05, "Higher = wall climbs faster, more vert."],
   ["rampHeight", "Ramp height", 1, 12, 0.2, "How tall the ramps are."],
+  ["waterSkip", "Water skip speed", 12, 60, 1, "Speed needed to skip across the pond. Slower = you sink."],
 ];
 const CAMERA_SLIDERS: SliderDef[] = [
   ["camDist", "Camera distance", 6, 20, 0.5, "How far behind the car the camera sits."],
@@ -350,6 +356,19 @@ apron.position.y = -0.08;
 // apron doesn't receive shadows: huge screen area, fogged out anyway
 scene.add(apron);
 
+// --- pond ----------------------------------------------------------------
+// The water-skip test case from Alex's notebook: a pond in the bowl
+// floor, front-right of spawn. Hit it fast and shallow and you skip
+// across in hops; arrive slow (or fall in steep) and you sink and
+// crawl. Position/radius scale with arena size so shrinking the bowl
+// doesn't leave the pond up the wall. Surface sits just above the
+// floor; the floor under it is painted deep blue so sinking reads.
+const WATER_Y = 0.14;
+const pond = { x: -47, z: 61, r: 27 };
+let waterMat: THREE.MeshLambertMaterial | null = null;
+const inPond = (x: number, z: number) =>
+  Math.hypot(x - pond.x, z - pond.z) < pond.r;
+
 let arenaGroup: THREE.Group | null = null;
 function buildArena() {
   if (arenaGroup) {
@@ -444,26 +463,274 @@ function buildArena() {
     mesh.castShadow = mesh.receiveShadow = true;
     arenaGroup.add(mesh);
   }
+  // Pond: deep disc under a translucent surface + a pale rim ring.
+  pond.r = THREE.MathUtils.clamp(R * 0.14, 14, 28);
+  pond.x = R * 0.36; pond.z = R * 0.38; // east side: south approach is clear of ramps
+  const deep = new THREE.Mesh(new THREE.CircleGeometry(pond.r, 48),
+    new THREE.MeshLambertMaterial({ color: 0x123a6e }));
+  deep.rotation.x = -Math.PI / 2;
+  deep.position.set(pond.x, 0.05, pond.z);
+  deep.receiveShadow = true;
+  arenaGroup.add(deep);
+  waterMat = new THREE.MeshLambertMaterial({
+    color: 0x2a7fe0, transparent: true, opacity: 0.8, emissive: 0x0a2a55,
+  });
+  const water = new THREE.Mesh(new THREE.CircleGeometry(pond.r, 48), waterMat);
+  water.rotation.x = -Math.PI / 2;
+  water.position.set(pond.x, WATER_Y, pond.z);
+  arenaGroup.add(water);
+  const rim = new THREE.Mesh(new THREE.RingGeometry(pond.r - 0.5, pond.r + 0.4, 48),
+    new THREE.MeshLambertMaterial({ color: 0x9fd4ff, transparent: true, opacity: 0.55, side: THREE.DoubleSide }));
+  rim.rotation.x = -Math.PI / 2;
+  rim.position.set(pond.x, WATER_Y + 0.03, pond.z);
+  arenaGroup.add(rim);
   scene.add(arenaGroup);
   renderer.shadowMap.needsUpdate = true;
 }
 buildArena();
 
-// Playground bits: cones to slalom, blocks to aim at. (No physics on
-// these yet — drive through them; that's a later pass.)
-const coneMat = new THREE.MeshLambertMaterial({ color: 0xff6a2a });
-for (let i = 0; i < 14; i++) {
-  const cone = new THREE.Mesh(new THREE.ConeGeometry(0.45, 1.1, 12), coneMat);
-  cone.position.set((i % 2 ? 6 : -6), 0.55, 25 + i * 6);
-  cone.castShadow = true;
-  scene.add(cone);
+// --- props: cones + blocks with simple rigid-ish physics -----------------
+// No physics engine: each prop is a sphere-ish body with velocity and
+// tumble. The car is two circles (front/rear). Hit a cone and it flies;
+// hit a big block and it shoves/tips while the car scrubs speed. Props
+// bounce on the heightfield, knock each other, float/sink in the pond,
+// and T reset puts them home. ~20 bodies, pairwise checks are nothing.
+type Prop = {
+  mesh: THREE.Mesh; vel: THREE.Vector3; angVel: THREE.Vector3;
+  radius: number; rest: number; mass: number; kind: "cone" | "block";
+  home: THREE.Vector3; cool: number; wasInPond: boolean;
+};
+const props: Prop[] = [];
+{
+  const coneMat = new THREE.MeshLambertMaterial({ color: 0xff6a2a });
+  const coneGeo = new THREE.ConeGeometry(0.45, 1.1, 12);
+  for (let i = 0; i < 14; i++) {
+    const cone = new THREE.Mesh(coneGeo, coneMat);
+    cone.position.set((i % 2 ? 6 : -6), 0.55, 25 + i * 6);
+    cone.castShadow = true;
+    scene.add(cone);
+    props.push({ mesh: cone, vel: new THREE.Vector3(), angVel: new THREE.Vector3(),
+      radius: 0.55, rest: 0.4, mass: 1, kind: "cone",
+      home: cone.position.clone(), cool: 0, wasInPond: false });
+  }
+  const blockMat = new THREE.MeshLambertMaterial({ color: 0x4a548c });
+  for (const [x, z, sz] of [[-28, 40, 6], [30, 70, 8], [-35, -30, 7], [26, -45, 5], [-60, -60, 9], [86, 6, 7]] as const) {
+    const b = new THREE.Mesh(new THREE.BoxGeometry(sz, sz, sz), blockMat);
+    b.position.set(x, sz / 2, z);
+    b.castShadow = b.receiveShadow = true;
+    scene.add(b);
+    props.push({ mesh: b, vel: new THREE.Vector3(), angVel: new THREE.Vector3(),
+      radius: sz * 0.55, rest: sz * 0.46, mass: (sz / 3) ** 2, kind: "block",
+      home: b.position.clone(), cool: 0, wasInPond: false });
+  }
 }
-const blockMat = new THREE.MeshLambertMaterial({ color: 0x39406e });
-for (const [x, z, s] of [[-28, 40, 6], [30, 70, 8], [-35, -30, 7], [26, -45, 5], [-60, -60, 9], [65, 30, 7]] as const) {
-  const b = new THREE.Mesh(new THREE.BoxGeometry(s, s, s), blockMat);
-  b.position.set(x, s / 2, z);
-  b.castShadow = b.receiveShadow = true;
-  scene.add(b);
+function resetProps() {
+  for (const pr of props) {
+    pr.mesh.position.copy(pr.home);
+    pr.mesh.quaternion.identity();
+    pr.vel.set(0, 0, 0); pr.angVel.set(0, 0, 0); pr.cool = 0;
+  }
+  renderer.shadowMap.needsUpdate = true;
+}
+const _pv = new THREE.Vector3(), _pq = new THREE.Quaternion(), _pe = new THREE.Euler();
+function updateProps(dt: number) {
+  let anyMoving = false;
+  // Car as two circles along its length, so the long nose counts.
+  const fx = Math.sin(yaw), fz = Math.cos(yaw);
+  const carR = tune.bodyWidth * 0.62 + 0.4;
+  const carSpeed = Math.hypot(vel.x, vel.z);
+  for (const pr of props) {
+    const m = pr.mesh.position;
+    pr.cool = Math.max(0, pr.cool - dt);
+    if (pr.cool === 0 && carSpeed > 1) {
+      for (const off of [tune.bodyLength * 0.28 + tune.nose * 0.4, -tune.bodyLength * 0.28]) {
+        const cx = pos.x + fx * off, cz = pos.z + fz * off;
+        const dx = m.x - cx, dz = m.z - cz;
+        const d = Math.hypot(dx, dz), minD = carR + pr.radius;
+        const yOverlap = m.y - pr.radius < pos.y + 2.0 && m.y + pr.radius > pos.y + 0.05;
+        if (d < minD && yOverlap) {
+          const nx = d > 0.01 ? dx / d : fx, nz = d > 0.01 ? dz / d : fz;
+          const kick = (5 + carSpeed * 0.55) / Math.pow(pr.mass, 1.5);
+          const carry = pr.kind === "cone" ? 0.8 : 0.8 / pr.mass;
+          pr.vel.x += vel.x * carry + nx * kick;
+          pr.vel.z += vel.z * carry + nz * kick;
+          pr.vel.y += (pr.kind === "cone" ? 3.5 + carSpeed * 0.14 : 0.8 + carSpeed * 0.03) / Math.sqrt(pr.mass);
+          // Tumble around the axis across the hit, plus a yaw twist.
+          pr.angVel.x += (nz * (4 + carSpeed * 0.25)) / pr.mass;
+          pr.angVel.z += (-nx * (4 + carSpeed * 0.25)) / pr.mass;
+          pr.angVel.y += ((dx * fz - dz * fx) * 1.5) / pr.mass;
+          m.x = cx + nx * minD; m.z = cz + nz * minD; // depenetrate
+          // The car pays a little for big blocks, almost nothing for cones.
+          const scrub = Math.min(0.16, 0.012 * pr.mass);
+          vel.x *= 1 - scrub; vel.z *= 1 - scrub;
+          pr.cool = 0.18;
+          break;
+        }
+      }
+    }
+    if (pr.vel.lengthSq() < 0.002 && pr.angVel.lengthSq() < 0.01) continue;
+    anyMoving = true;
+    const pondHere = inPond(m.x, m.z);
+    if (pondHere && !pr.wasInPond && pr.vel.y < -2) splash(m.x, m.z, 0.7);
+    pr.wasInPond = pondHere;
+    pr.vel.y -= 22 * dt;
+    m.addScaledVector(pr.vel, dt);
+    const gh = groundHeight(m.x, m.z);
+    const floor = pondHere && pr.kind === "cone"
+      ? Math.max(gh + pr.rest, WATER_Y + 0.18) // cones float
+      : gh + pr.rest;
+    if (m.y < floor) {
+      m.y = floor;
+      if (pr.vel.y < -2.5) pr.vel.y *= -0.38; else pr.vel.y = 0;
+      const fr = Math.exp(-(pondHere ? 2.2 : pr.kind === "block" ? 3.2 : 1.6) * dt);
+      pr.vel.x *= fr; pr.vel.z *= fr;
+      pr.angVel.multiplyScalar(Math.exp(-2.4 * dt));
+    } else {
+      pr.vel.x *= Math.exp(-0.12 * dt); pr.vel.z *= Math.exp(-0.12 * dt);
+      pr.angVel.multiplyScalar(Math.exp(-0.25 * dt));
+    }
+    _pe.set(pr.angVel.x * dt, pr.angVel.y * dt, pr.angVel.z * dt);
+    _pq.setFromEuler(_pe);
+    pr.mesh.quaternion.premultiply(_pq).normalize();
+  }
+  // Prop vs prop: push apart, trade a bit of velocity. 20 bodies.
+  for (let i = 0; i < props.length; i++) for (let j = i + 1; j < props.length; j++) {
+    const a = props[i], b = props[j];
+    const pa = a.mesh.position, pb = b.mesh.position;
+    const dx = pb.x - pa.x, dz = pb.z - pa.z;
+    const d = Math.hypot(dx, dz), minD = a.radius + b.radius;
+    if (d < minD && d > 0.01 && Math.abs(pa.y - pb.y) < a.radius + b.radius) {
+      const nx = dx / d, nz = dz / d, push = (minD - d) / 2;
+      pa.x -= nx * push; pa.z -= nz * push;
+      pb.x += nx * push; pb.z += nz * push;
+      const rel = (b.vel.x - a.vel.x) * nx + (b.vel.z - a.vel.z) * nz;
+      if (rel < 0) {
+        const imp = -rel * 0.6;
+        a.vel.x -= nx * imp / Math.sqrt(a.mass); a.vel.z -= nz * imp / Math.sqrt(a.mass);
+        b.vel.x += nx * imp / Math.sqrt(b.mass); b.vel.z += nz * imp / Math.sqrt(b.mass);
+        a.angVel.y += imp * 0.3; b.angVel.y -= imp * 0.3;
+        anyMoving = true;
+      }
+    }
+  }
+  if (anyMoving) renderer.shadowMap.needsUpdate = true;
+}
+
+// --- particles: tire smoke + water splash, one cheap pool ----------------
+// One Points cloud with a tiny shader for per-particle size/alpha.
+// Smoke puffs off the rear tires in a drift; splash bursts on water
+// skips/sinks and props landing in the pond. Pool is fixed — spawning
+// overwrites the oldest, zero allocation in the loop.
+const P_MAX = 700;
+const pPos = new Float32Array(P_MAX * 3), pCol = new Float32Array(P_MAX * 3);
+const pSize = new Float32Array(P_MAX), pAlpha = new Float32Array(P_MAX);
+const pVel = new Float32Array(P_MAX * 3), pLife = new Float32Array(P_MAX);
+const pMaxLife = new Float32Array(P_MAX), pGrow = new Float32Array(P_MAX);
+const pGrav = new Float32Array(P_MAX), pBaseAlpha = new Float32Array(P_MAX);
+let pNext = 0;
+const pGeo = new THREE.BufferGeometry();
+pGeo.setAttribute("position", new THREE.BufferAttribute(pPos, 3));
+pGeo.setAttribute("pcolor", new THREE.BufferAttribute(pCol, 3));
+pGeo.setAttribute("psize", new THREE.BufferAttribute(pSize, 1));
+pGeo.setAttribute("palpha", new THREE.BufferAttribute(pAlpha, 1));
+const pMat = new THREE.ShaderMaterial({
+  transparent: true, depthWrite: false,
+  vertexShader: `
+    attribute vec3 pcolor; attribute float psize; attribute float palpha;
+    varying vec3 vC; varying float vA;
+    void main() {
+      vC = pcolor; vA = palpha;
+      vec4 mv = modelViewMatrix * vec4(position, 1.0);
+      gl_PointSize = psize * (240.0 / max(1.0, -mv.z));
+      gl_Position = projectionMatrix * mv;
+    }`,
+  fragmentShader: `
+    varying vec3 vC; varying float vA;
+    void main() {
+      float d = length(gl_PointCoord - 0.5);
+      float a = vA * smoothstep(0.5, 0.12, d);
+      if (a < 0.003) discard;
+      gl_FragColor = vec4(vC, a);
+    }`,
+});
+const pPoints = new THREE.Points(pGeo, pMat);
+pPoints.frustumCulled = false;
+scene.add(pPoints);
+function spawnP(x: number, y: number, z: number, vx: number, vy: number, vz: number,
+  life: number, size: number, grow: number, grav: number, alpha: number,
+  r: number, g: number, b: number) {
+  const i = pNext; pNext = (pNext + 1) % P_MAX;
+  pPos.set([x, y, z], i * 3); pVel.set([vx, vy, vz], i * 3);
+  pCol.set([r, g, b], i * 3);
+  pLife[i] = pMaxLife[i] = life; pSize[i] = size; pGrow[i] = grow;
+  pGrav[i] = grav; pBaseAlpha[i] = alpha; pAlpha[i] = alpha;
+}
+function splash(x: number, z: number, strength: number) {
+  const n = Math.round(22 * strength);
+  for (let i = 0; i < n; i++) {
+    const a = Math.random() * Math.PI * 2, sp = (2 + Math.random() * 6) * strength;
+    spawnP(x, WATER_Y + 0.2, z,
+      Math.cos(a) * sp + vel.x * 0.25, 3 + Math.random() * 6 * strength,
+      Math.sin(a) * sp + vel.z * 0.25,
+      0.45 + Math.random() * 0.4, 1.6 + Math.random() * 2, 2.5, 20, 0.75,
+      0.65, 0.85, 1.0);
+  }
+}
+function updateParticles(dt: number) {
+  for (let i = 0; i < P_MAX; i++) {
+    if (pLife[i] <= 0) { pAlpha[i] = 0; continue; }
+    pLife[i] -= dt;
+    pVel[i * 3 + 1] -= pGrav[i] * dt;
+    pPos[i * 3] += pVel[i * 3] * dt;
+    pPos[i * 3 + 1] += pVel[i * 3 + 1] * dt;
+    pPos[i * 3 + 2] += pVel[i * 3 + 2] * dt;
+    pSize[i] += pGrow[i] * dt;
+    pAlpha[i] = pBaseAlpha[i] * Math.max(0, pLife[i] / pMaxLife[i]);
+  }
+  pGeo.attributes.position.needsUpdate = true;
+  pGeo.attributes.pcolor.needsUpdate = true;
+  pGeo.attributes.psize.needsUpdate = true;
+  pGeo.attributes.palpha.needsUpdate = true;
+}
+
+// --- wind lines ------------------------------------------------------------
+// Speed lines rushing past the camera at high speed. FOV kick is Alex's
+// slider and they set it 0, so sensation comes from these instead.
+// Lines spawn in a shell around the car and stream backward along the
+// velocity; opacity fades in with speed fraction.
+const W_MAX = 70;
+const wPos = new Float32Array(W_MAX * 6);
+const wState = new Float32Array(W_MAX * 4); // x,y,z,life
+const wGeo = new THREE.BufferGeometry();
+wGeo.setAttribute("position", new THREE.BufferAttribute(wPos, 3));
+const wMat = new THREE.LineBasicMaterial({ color: 0xcfe4ff, transparent: true, opacity: 0 });
+const windLinesObj = new THREE.LineSegments(wGeo, wMat);
+windLinesObj.frustumCulled = false;
+scene.add(windLinesObj);
+function updateWind(dt: number, speedFrac: number) {
+  const amt = tune.windLines * THREE.MathUtils.clamp((speedFrac - 0.4) / 0.6, 0, 1);
+  wMat.opacity = 0.4 * Math.min(1, amt);
+  windLinesObj.visible = amt > 0.02;
+  if (!windLinesObj.visible) return;
+  const sp = Math.hypot(vel.x, vel.z) || 1;
+  const dx = vel.x / sp, dz = vel.z / sp;
+  const len = 1.2 + sp * 0.055;
+  for (let i = 0; i < W_MAX; i++) {
+    wState[i * 4 + 3] -= dt;
+    if (wState[i * 4 + 3] <= 0) {
+      // Respawn ahead/side of the car, in a shell the camera can see.
+      const a = Math.random() * Math.PI * 2, rr = 5 + Math.random() * 13;
+      wState[i * 4] = pos.x + Math.cos(a) * rr + dx * 8;
+      wState[i * 4 + 1] = pos.y + 0.4 + Math.random() * 5.5;
+      wState[i * 4 + 2] = pos.z + Math.sin(a) * rr + dz * 8;
+      wState[i * 4 + 3] = 0.25 + Math.random() * 0.5;
+    }
+    wState[i * 4] -= vel.x * dt * 0.92;
+    wState[i * 4 + 2] -= vel.z * dt * 0.92;
+    const x = wState[i * 4], y = wState[i * 4 + 1], z = wState[i * 4 + 2];
+    wPos.set([x, y, z, x - dx * len, y, z - dz * len], i * 6);
+  }
+  wGeo.attributes.position.needsUpdate = true;
 }
 
 // --- car -----------------------------------------------------------------
@@ -536,6 +803,9 @@ let overturned = false;
 // back up to the slide band — a perpetual yo-yo on the bowl wall with
 // the throttle held. Character controllers do the same state latch.
 let slideLatch = false;
+// Water: sinkAmt eases 0..1 while crawling in the pond too slow to
+// plane; skipping is true during a skip hop for the HUD.
+let sinkAmt = 0, skipping = false;
 const keys = new Set<string>();
 addEventListener("keydown", (e) => {
   if (e.code === "Tab") { e.preventDefault(); inspector.classList.toggle("hidden"); }
@@ -554,6 +824,8 @@ function reset() {
   yaw = yawVel = pitch = roll = pitchVel = rollVel = 0;
   overturned = false;
   slideLatch = false;
+  sinkAmt = 0; skipping = false;
+  resetProps();
 }
 
 // Flip back onto the wheels where you are: same spot, same heading, keep
@@ -973,6 +1245,15 @@ function stepInner(dt: number) {
   }
   const authority = groundN && !slideLatch
     ? slopeAuthority(slopeAngle(groundN)) : groundN ? 0 : 1;
+  // Pond: too slow to plane = you sink and crawl (engine weak, drag
+  // strong, body settles into the water). Fast enough = planing hops,
+  // handled where the car meets the surface below.
+  const pondHere = inPond(pos.x, pos.z);
+  const sinkTarget = pondHere && grounded && speed < tune.waterSkip ? 1 : 0;
+  sinkAmt += (sinkTarget - sinkAmt) * Math.min(1, 3 * dt);
+  if (pondHere && grounded && speed < tune.waterSkip) {
+    vel.x *= Math.exp(-0.85 * dt); vel.z *= Math.exp(-0.85 * dt);
+  }
   if (grounded && overturned) {
     // On the roof/side: no engine, no steering, no jump — scrub to a
     // stop and wait for R. But slope gravity still applies, so an
@@ -991,7 +1272,8 @@ function stepInner(dt: number) {
     // Authority scales all of it: on a near-vertical wall the tires have
     // nothing to push against, so throttle does ~nothing and gravity
     // wins. Momentum is untouched — that's what carries you up the wall.
-    const engineNow = tune.engine * curveMul("engine", speedFrac) * authority;
+    const engineNow = tune.engine * curveMul("engine", speedFrac) * authority
+      * (pondHere && speed < tune.waterSkip ? 0.4 : 1);
     if (throttle > 0 && fSpeed < tune.topSpeed)
       vel.addScaledVector(fwd, engineNow * tune.accel * curveMul("accel", speedFrac) * dt);
     if (throttle < 0) vel.addScaledVector(fwd, (fSpeed > 1 ? -engineNow * 1.4 : -engineNow * 0.55) * dt);
@@ -1027,7 +1309,14 @@ function stepInner(dt: number) {
     const n = groundN!;
     applySlopeGravity(n, dt);
 
-    if (down("Space")) {
+    // Planing: grounded in the pond at skip speed = the surface throws
+    // you into a hop. Each landing back on the water bounces again
+    // (below) until speed bleeds under the threshold and you sink.
+    if (pondHere && speed >= tune.waterSkip && !overturned) {
+      vel.y = 4 + speed * 0.06;
+      grounded = false; airTime = 0; skipping = true;
+      splash(pos.x, pos.z, 0.8);
+    } else if (down("Space")) {
       vel.addScaledVector(n, tune.jump);
       grounded = false; airTime = 0; jumped = true;
     }
@@ -1104,6 +1393,26 @@ function stepInner(dt: number) {
   const prevRamp = rampHeightAt(pos.x, pos.z);
   pos.addScaledVector(vel, dt);
   let gh = groundHeight(pos.x, pos.z);
+  // Meeting the pond surface from the air: fast + shallow = skip bounce
+  // (keep most speed, hop again); slow or steep = crash in and sink.
+  // Bounce leaves pos.y above the floor with vel.y > 0, so the landing
+  // logic below correctly keeps the car airborne.
+  if (!wasGrounded && inPond(pos.x, pos.z) && pos.y <= WATER_Y + 0.05 && vel.y <= 0.5) {
+    const horiz = Math.hypot(vel.x, vel.z);
+    if (horiz >= tune.waterSkip && vel.y > -horiz * 0.6) {
+      pos.y = WATER_Y + 0.05;
+      vel.y = Math.max(4, -vel.y * 0.5 + horiz * 0.06);
+      vel.x *= 0.97; vel.z *= 0.97;
+      skipping = true;
+      splash(pos.x, pos.z, 1);
+    } else if (vel.y < -3 || horiz < tune.waterSkip) {
+      splash(pos.x, pos.z, 1.6);
+      vel.x *= 0.55; vel.z *= 0.55; vel.y = 0;
+      pos.y = gh; grounded = true; airTime = 0; skipping = false;
+      sinkAmt = Math.max(sinkAmt, 0.7);
+    }
+  }
+  if (!inPond(pos.x, pos.z)) skipping = false;
   // Ramp backs/sides are cliffs, not slopes: don't teleport up them.
   if (wasGrounded && !jumped && rampHeightAt(pos.x, pos.z) - prevRamp > 1.2) {
     pos.x = prevX; pos.z = prevZ;
@@ -1135,7 +1444,7 @@ function stepInner(dt: number) {
       // the slope gave you; that's the airtime.
       grounded = false; airTime = 0;
     } else {
-      pos.y = gh;
+      pos.y = gh - 0.55 * sinkAmt; // settled into the pond when sunk
       grounded = true;
       // Bowl lip: slope near-vertical and still moving up fast = launch
       // before the rim flattens your velocity. Slow = you stay on the
@@ -1228,7 +1537,7 @@ const speedEl = document.getElementById("speed")!;
 const clock = new THREE.Clock();
 let fpsFrames = 0, fpsTime = 0, fps = 0;
 let lastSunCx = NaN, lastSunCz = NaN;
-let lastStats = "", lastSpeed = -1;
+let lastStats = "", lastSpeed = -1, smokeAcc = 0;
 const camTarget = new THREE.Vector3();
 // Spring chase camera state. An anchor point sits behind the car at the
 // desired distance/height; the camera is a spring chasing that anchor
@@ -1259,9 +1568,17 @@ const camLookPoint = new THREE.Vector3();
   x: pos.x, y: pos.y, z: pos.z, vx: vel.x, vy: vel.y, vz: vel.z,
   yaw, pitch, roll, grounded, overturned,
   r: Math.hypot(pos.x, pos.z), gh: groundHeight(pos.x, pos.z),
+  sinkAmt, skipping, inPond: inPond(pos.x, pos.z),
+  pond: { ...pond },
 });
 (window as unknown as { __teleport: (x: number, z: number, y: number) => void }).__teleport =
   (x, z, y) => { pos.set(x, groundHeight(x, z), z); vel.set(0, 0, 0); yaw = y; yawVel = 0; pitch = roll = 0; overturned = false; slideLatch = false; grounded = true; };
+(window as unknown as { __props: () => unknown }).__props = () =>
+  props.map((pr) => ({ kind: pr.kind, x: pr.mesh.position.x, y: pr.mesh.position.y,
+    z: pr.mesh.position.z, vx: pr.vel.x, vy: pr.vel.y, vz: pr.vel.z,
+    moved: Math.hypot(pr.mesh.position.x - pr.home.x, pr.mesh.position.z - pr.home.z) }));
+(window as unknown as { __launch: (vx: number, vz: number, vy?: number) => void }).__launch =
+  (vx, vz, vy = 0) => { vel.set(vx, vy, vz); if (vy > 0) { grounded = false; airTime = 0; } };
 (window as unknown as { __camPitch: () => number }).__camPitch = () => {
   const d = camera.getWorldDirection(new THREE.Vector3());
   return THREE.MathUtils.radToDeg(Math.asin(-d.y)); // degrees looking down
@@ -1271,6 +1588,30 @@ function frame() {
   requestAnimationFrame(frame);
   const dt = Math.min(clock.getDelta(), 1 / 30);
   step(dt);
+  updateProps(dt);
+  // Tire smoke off the rear wheels while drifting (rate by drift angle).
+  if (grounded && !overturned && tune.smoke > 0) {
+    const spNow = Math.hypot(vel.x, vel.z);
+    if (spNow > 10 && driftAngle > 0.3) {
+      smokeAcc += dt * 110 * tune.smoke * Math.min(1, driftAngle / 1.2);
+      const fx2 = Math.sin(yaw), fz2 = Math.cos(yaw);
+      while (smokeAcc >= 1) {
+        smokeAcc -= 1;
+        const side = Math.random() < 0.5 ? -1 : 1;
+        spawnP(
+          pos.x - fx2 * tune.bodyLength * 0.32 + fz2 * side * tune.bodyWidth * 0.42,
+          pos.y + 0.35,
+          pos.z - fz2 * tune.bodyLength * 0.32 - fx2 * side * tune.bodyWidth * 0.42,
+          -vel.x * 0.12 + (Math.random() - 0.5) * 2, 1.2 + Math.random() * 1.6,
+          -vel.z * 0.12 + (Math.random() - 0.5) * 2,
+          0.7 + Math.random() * 0.7, 2.2 + Math.random() * 2, 5, -1.5, 0.32,
+          0.78, 0.78, 0.82);
+      }
+    }
+  }
+  updateParticles(dt);
+  updateWind(dt, Math.min(1, Math.hypot(vel.x, vel.z) / tune.topSpeed));
+  if (waterMat) waterMat.opacity = 0.76 + 0.07 * Math.sin(performance.now() / 480);
 
   car.position.copy(pos);
   car.rotation.y = yaw;
@@ -1394,7 +1735,9 @@ function frame() {
   // every frame forces style/layout work for nothing.
   const sliding = grounded && !overturned && (slideLatch ||
     slopeAuthority(slopeAngle(groundNormal(pos.x, pos.z))) < 0.5);
-  const statsText = `${fps} fps · drift ${Math.round(THREE.MathUtils.radToDeg(driftAngle))}°${grounded ? "" : " · air"}${sliding ? " · sliding — too steep to drive" : ""}${overturned ? " · overturned — R to flip" : ""}`;
+  const waterText = skipping && inPond(pos.x, pos.z) ? " · skipping!"
+    : sinkAmt > 0.4 ? " · sunk — too slow to skip, crawl out or T" : "";
+  const statsText = `${fps} fps · drift ${Math.round(THREE.MathUtils.radToDeg(driftAngle))}°${grounded ? "" : " · air"}${waterText}${sliding ? " · sliding — too steep to drive" : ""}${overturned ? " · overturned — R to flip" : ""}`;
   if (statsText !== lastStats) { lastStats = statsText; stats.textContent = statsText; }
   const speedKmh = Math.round(speed * 3.6);
   if (speedKmh !== lastSpeed) { lastSpeed = speedKmh; speedEl.textContent = String(speedKmh); }

@@ -1,7 +1,7 @@
 import * as THREE from "three";
 import "./style.css";
 
-// hohmanndrift v0.5.1 — movement prototype.
+// hohmanndrift v0.6.0 — movement prototype.
 // The whole point: drift into a turn and keep going, into a spin, out the
 // other side still moving. Velocity, facing, grip and rotation are separate
 // dials on purpose — real tire physics fights that move, so we fake it.
@@ -37,7 +37,9 @@ const DEFAULTS: Tuning = {
   cabinPos: -0.05, cabinSize: 1.05, wheelSize: 1,
   // Bowl arena: flat radius, lip height, steepness (wall run = height /
   // steepness), ramp lip height. Arena sliders rebuild the bowl live.
-  arenaSize: 110, wallHeight: 16, wallSteepness: 1.1, rampHeight: 3.2,
+  // Alex maxed all four 2026-12-31, so these are the defaults and the
+  // slider ranges now go past them.
+  arenaSize: 180, wallHeight: 30, wallSteepness: 2.2, rampHeight: 8,
 };
 const tune: Tuning = { ...DEFAULTS };
 
@@ -173,10 +175,10 @@ const SLIDERS: [keyof Tuning, string, number, number, number][] = [
   ["weight", "Weight (higher = heavier)", 0.5, 8, 0.1],
 ];
 const ARENA_SLIDERS: [keyof Tuning, string, number, number, number][] = [
-  ["arenaSize", "Arena size (flat radius)", 60, 180, 5],
-  ["wallHeight", "Bowl wall height", 6, 30, 1],
-  ["wallSteepness", "Bowl wall steepness", 0.5, 2.2, 0.05],
-  ["rampHeight", "Ramp height", 1, 8, 0.2],
+  ["arenaSize", "Arena size (flat radius)", 60, 260, 5],
+  ["wallHeight", "Bowl wall height", 6, 45, 1],
+  ["wallSteepness", "Bowl wall steepness", 0.5, 3.2, 0.05],
+  ["rampHeight", "Ramp height", 1, 12, 0.2],
 ];
 const CAMERA_SLIDERS: [keyof Tuning, string, number, number, number][] = [
   ["camDist", "Camera distance", 6, 20, 0.5],
@@ -258,20 +260,28 @@ function bowlHeight(x: number, z: number): number {
 
 // Ramps: drive up the curved face, leave the lip with whatever velocity
 // the slope gave you. Same heightfield as the bowl — max() of the two.
+// Ramp length scales with ramp height: a taller ramp gets a longer run
+// so the lip angle stays driveable (~35°) instead of turning into a
+// wall you embed in. This is the level-design half of slope limits —
+// shape the geometry so the steep part is somewhere you launch from,
+// not somewhere you park.
 type RampDef = { x: number; z: number; dx: number; dz: number; length: number; width: number; scale: number };
 const RAMPS: RampDef[] = [
   { x: 18, z: -2, dx: 0, dz: 1, length: 11, width: 8, scale: 1 },
   { x: -38, z: 34, dx: -1, dz: 0, length: 13, width: 9, scale: 1.4 },
   { x: 44, z: -48, dx: 0, dz: -1, length: 12, width: 8, scale: 1.2 },
 ];
+const rampLength = (r: RampDef) =>
+  r.length * THREE.MathUtils.clamp(tune.rampHeight / 3.2, 1, 1.9);
 function rampHeightAt(x: number, z: number): number {
   let h = 0;
   for (const r of RAMPS) {
     const px = x - r.x, pz = z - r.z;
+    const len = rampLength(r);
     const u = px * r.dx + pz * r.dz;          // along the ramp, 0..length
     const v = -px * r.dz + pz * r.dx;         // across it
-    if (u > 0 && u < r.length && Math.abs(v) < r.width / 2)
-      h = Math.max(h, tune.rampHeight * r.scale * Math.pow(u / r.length, 1.35));
+    if (u > 0 && u < len && Math.abs(v) < r.width / 2)
+      h = Math.max(h, tune.rampHeight * r.scale * Math.pow(u / len, 1.35));
   }
   return h;
 }
@@ -288,6 +298,35 @@ function groundNormal(x: number, z: number): THREE.Vector3 {
   const g = Math.hypot(gx, gz), maxG = Math.tan(THREE.MathUtils.degToRad(80));
   if (g > maxG) { gx *= maxG / g; gz *= maxG / g; }
   return _n.set(-gx, 1, -gz).normalize();
+}
+
+// --- slope limits --------------------------------------------------------
+// How every game stops steep ground from eating the car (character
+// controllers call it max slope angle; racing games do the same with
+// tire grip): past a driveable angle, the surface stops being ground
+// you control and becomes a slide. Engine/grip authority fades out
+// between DRIVE and SLIDE, gravity along the slope takes over, and
+// momentum still carries you up and over — riding the bowl wall at
+// speed works, parking on it doesn't. Without this, grip kills the
+// downhill slide, the engine fights gravity to a standstill, and a
+// landing judged "overturned" against an 80° wall never moves again.
+const SLOPE_DRIVE = THREE.MathUtils.degToRad(45); // full authority below
+const SLOPE_SLIDE = THREE.MathUtils.degToRad(62); // pure slide above
+const slopeAngle = (n: THREE.Vector3) =>
+  Math.acos(THREE.MathUtils.clamp(n.y, -1, 1));
+function slopeAuthority(angle: number): number {
+  const t = THREE.MathUtils.clamp(
+    (SLOPE_SLIDE - angle) / (SLOPE_SLIDE - SLOPE_DRIVE), 0, 1);
+  return t * t * (3 - 2 * t); // smoothstep, no authority cliff
+}
+// Gravity along the surface + velocity projected onto the tangent plane.
+// The projection is what rotates velocity skyward riding up the wall
+// and turns a wall landing into a slide instead of an embed.
+function applySlopeGravity(n: THREE.Vector3, dt: number) {
+  vel.x += 22 * n.x * n.y * dt;
+  vel.y += (-22 + 22 * n.y * n.y) * dt;
+  vel.z += 22 * n.z * n.y * dt;
+  vel.addScaledVector(n, -vel.dot(n));
 }
 
 // Distant apron so the bowl doesn't float in void.
@@ -366,10 +405,11 @@ function buildArena() {
   // Ramp meshes from the same profile the heightfield uses.
   const rampMat = new THREE.MeshLambertMaterial({ color: 0x8a2be2, side: THREE.DoubleSide });
   for (const r of RAMPS) {
+    const len = rampLength(r);
     const segs = 14, rp: number[] = [], ri: number[] = [];
     for (let i = 0; i <= segs; i++) {
-      const u = (i / segs) * r.length;
-      const h = tune.rampHeight * r.scale * Math.pow(u / r.length, 1.35);
+      const u = (i / segs) * len;
+      const h = tune.rampHeight * r.scale * Math.pow(u / len, 1.35);
       for (const v of [-r.width / 2, r.width / 2])
         rp.push(r.x + r.dx * u - r.dz * v, h, r.z + r.dz * u + r.dx * v);
     }
@@ -382,8 +422,8 @@ function buildArena() {
     const base = rp.length / 3;
     const corner = (u: number, v: number, y: number) =>
       [r.x + r.dx * u - r.dz * v, y, r.z + r.dz * u + r.dx * v] as const;
-    rp.push(...corner(r.length, -r.width / 2, lipH), ...corner(r.length, r.width / 2, lipH),
-            ...corner(r.length, -r.width / 2, 0), ...corner(r.length, r.width / 2, 0));
+    rp.push(...corner(len, -r.width / 2, lipH), ...corner(len, r.width / 2, lipH),
+            ...corner(len, -r.width / 2, 0), ...corner(len, r.width / 2, 0));
     ri.push(base, base + 2, base + 1, base + 2, base + 3, base + 1);
     const geo = new THREE.BufferGeometry();
     geo.setAttribute("position", new THREE.Float32BufferAttribute(rp, 3));
@@ -479,6 +519,12 @@ let yaw = 0, yawVel = 0, pitch = 0, roll = 0, pitchVel = 0, rollVel = 0;
 let grounded = true, airTime = 0;
 // Landed on the roof/side: stays that way until R flips it back. No auto-reset.
 let overturned = false;
+// Slide latch: once a slope is steep enough to slide on, engine/grip
+// stay off until the ground is nearly flat again. Without the latch,
+// sliding down into the driveable band lets the engine climb straight
+// back up to the slide band — a perpetual yo-yo on the bowl wall with
+// the throttle held. Character controllers do the same state latch.
+let slideLatch = false;
 const keys = new Set<string>();
 addEventListener("keydown", (e) => {
   if (e.code === "Tab") { e.preventDefault(); inspector.classList.toggle("hidden"); }
@@ -496,6 +542,7 @@ function reset() {
   pos.set(0, 0, -12); vel.set(0, 0, 0);
   yaw = yawVel = pitch = roll = pitchVel = rollVel = 0;
   overturned = false;
+  slideLatch = false;
 }
 
 // Flip back onto the wheels where you are: same spot, same heading, keep
@@ -516,9 +563,16 @@ function slopePitchRoll(x: number, z: number): { pitch: number; roll: number } {
 
 function flipUpright() {
   const s = slopePitchRoll(pos.x, pos.z);
-  pitch = s.pitch; roll = s.roll; pitchVel = rollVel = 0;
+  const n = groundNormal(pos.x, pos.z);
+  const steep = slopeAngle(n) > SLOPE_DRIVE;
+  // On a steep wall, "upright" is world-up, not wall-aligned, and the
+  // hop goes out along the normal (away from the wall) so you clear it
+  // and slide/land below instead of re-sticking where you were.
+  pitch = steep ? 0 : s.pitch; roll = steep ? 0 : s.roll;
+  pitchVel = rollVel = 0;
   overturned = false;
-  vel.y = 3;
+  vel.addScaledVector(n, steep ? 6 : 3);
+  vel.y = Math.max(vel.y, 3);
   grounded = false;
   airTime = 0;
 }
@@ -850,6 +904,7 @@ function refreshSliders() {
 
 // --- physics -------------------------------------------------------------
 const fwd = new THREE.Vector3(), right = new THREE.Vector3(), tmp = new THREE.Vector3();
+const _groundN = new THREE.Vector3();
 let driftAngle = 0;
 
 function step(dt: number) {
@@ -871,31 +926,53 @@ function stepInner(dt: number) {
 
   const speedFrac = THREE.MathUtils.clamp(speed / tune.topSpeed, 0, 1);
   const driftFrac = THREE.MathUtils.clamp(driftAngle / (Math.PI / 2), 0, 1);
+  // Slope under the car decides how much of a driving surface this is.
+  // Copied out of groundNormal's shared result: slopePitchRoll below
+  // calls it again and would overwrite the normal mid-step.
+  const groundN = grounded ? _groundN.copy(groundNormal(pos.x, pos.z)) : null;
+  if (groundN) {
+    const angle = slopeAngle(groundN);
+    if (angle > THREE.MathUtils.degToRad(58)) slideLatch = true;
+    else if (angle < THREE.MathUtils.degToRad(40)) slideLatch = false;
+  }
+  const authority = groundN && !slideLatch
+    ? slopeAuthority(slopeAngle(groundN)) : groundN ? 0 : 1;
   if (grounded && overturned) {
-    // On the roof/side: no engine, no steering, no jump — just scrub to a
-    // stop and wait for R. Pitch/roll stay exactly as landed.
-    vel.x *= Math.exp(-2.2 * dt); vel.z *= Math.exp(-2.2 * dt);
-    yawVel *= Math.exp(-2.2 * dt);
+    // On the roof/side: no engine, no steering, no jump — scrub to a
+    // stop and wait for R. But slope gravity still applies, so an
+    // overturned car on the bowl wall slides back down to the floor
+    // instead of sticking to the wall forever. Friction fades with
+    // authority: flat = scrub hard, steep = slide.
+    const scrub = 0.35 + 1.85 * authority;
+    vel.x *= Math.exp(-scrub * dt); vel.z *= Math.exp(-scrub * dt);
+    yawVel *= Math.exp(-scrub * dt);
     yaw += yawVel * dt;
+    if (groundN) applySlopeGravity(groundN, dt);
   } else if (grounded) {
     // Engine / brake / reverse. Acceleration multiplies engine force —
     // slider sets overall punch, its curve shapes where in the speed range
     // the punch lives (front-load it for launch, taper it near top speed).
-    const engineNow = tune.engine * curveMul("engine", speedFrac);
+    // Authority scales all of it: on a near-vertical wall the tires have
+    // nothing to push against, so throttle does ~nothing and gravity
+    // wins. Momentum is untouched — that's what carries you up the wall.
+    const engineNow = tune.engine * curveMul("engine", speedFrac) * authority;
     if (throttle > 0 && fSpeed < tune.topSpeed)
       vel.addScaledVector(fwd, engineNow * tune.accel * curveMul("accel", speedFrac) * dt);
     if (throttle < 0) vel.addScaledVector(fwd, (fSpeed > 1 ? -engineNow * 1.4 : -engineNow * 0.55) * dt);
-    if (handbrake) vel.multiplyScalar(Math.exp(-0.22 * dt));
+    if (handbrake) vel.multiplyScalar(Math.exp(-0.22 * authority * dt));
     vel.x *= Math.exp(-0.12 * dt); vel.z *= Math.exp(-0.12 * dt); // drag
 
     // Grip: kill sideways velocity. Low while drifting = the car slides
     // along its old line while the nose rotates. That gap is the game.
-    const gripNow = handbrake
+    // Grip also fades on steep slopes — full grip traversing the bowl
+    // wall would cancel the downhill slide and pin the car to the wall.
+    const gripNow = (handbrake
       ? tune.driftGrip * curveMul("driftGrip", driftFrac)
-      : tune.grip * curveMul("grip", speedFrac);
+      : tune.grip * curveMul("grip", speedFrac)) * authority;
     vel.addScaledVector(right, -rSpeed * (1 - Math.exp(-gripNow * dt)));
 
-    // Steering: heavier car = yaw chases the target slower.
+    // Steering: heavier car = yaw chases the target slower. Some steering
+    // survives on a slide so you can point the nose downhill.
     const speedFactor = THREE.MathUtils.clamp(speed / 9, 0, 1) * (fSpeed < -0.5 ? -1 : 1);
     let targetYawVel = steerIn * tune.steer * curveMul("steer", speedFrac) * speedFactor;
     if (handbrake) targetYawVel = steerIn * tune.driftTurn * curveMul("driftTurn", speedFrac) * Math.max(speedFactor, 0.25);
@@ -903,6 +980,7 @@ function stepInner(dt: number) {
     // past the drift instead of settling. Release Shift to catch grip.
     if (handbrake && steerIn !== 0 && driftAngle > 0.45)
       targetYawVel += steerIn * tune.spin * curveMul("spin", driftFrac);
+    targetYawVel *= 0.35 + 0.65 * authority;
     yawVel += (targetYawVel - yawVel) * (1 - Math.exp(-tune.weight * curveMul("weight", speedFrac) * dt));
     yaw += yawVel * dt;
 
@@ -910,11 +988,8 @@ function stepInner(dt: number) {
     // bowl wall, speeds you back down), and velocity is constrained to
     // the surface tangent — so riding up the wall rotates your velocity
     // skyward. At the lip that velocity is your launch. Same on ramps.
-    const n = groundNormal(pos.x, pos.z);
-    vel.x += 22 * n.x * n.y * dt;
-    vel.y += (-22 + 22 * n.y * n.y) * dt;
-    vel.z += 22 * n.z * n.y * dt;
-    vel.addScaledVector(n, -vel.dot(n));
+    const n = groundN!;
+    applySlopeGravity(n, dt);
 
     if (down("Space")) {
       vel.addScaledVector(n, tune.jump);
@@ -948,7 +1023,7 @@ function stepInner(dt: number) {
   }
 
   const wasGrounded = grounded || jumped;
-  const prevX = pos.x, prevZ = pos.z;
+  const prevX = pos.x, prevZ = pos.z, prevY = pos.y;
   const prevRamp = rampHeightAt(pos.x, pos.z);
   pos.addScaledVector(vel, dt);
   let gh = groundHeight(pos.x, pos.z);
@@ -957,6 +1032,25 @@ function stepInner(dt: number) {
     pos.x = prevX; pos.z = prevZ;
     vel.x *= 0.3; vel.z *= 0.3;
     gh = groundHeight(pos.x, pos.z);
+  }
+  // Depenetration / step limit: if the ground rose far more this substep
+  // than your own vertical velocity explains, you drove into a cliff
+  // face (ramp side, wall at a bad angle), not up a slope. Standard
+  // character-controller move: push back out along the downhill
+  // direction and kill the into-surface velocity, keeping the
+  // along-surface part — you slide along the face instead of embedding
+  // in it or teleporting up it. Riding a real slope never triggers
+  // this: tangent velocity means the rise matches vel.y.
+  if (wasGrounded && !jumped && gh - pos.y > 0.6 + Math.max(0, vel.y) * dt) {
+    const n = groundNormal(pos.x, pos.z);
+    const gradMag = Math.hypot(n.x, n.z) / Math.max(n.y, 0.05);
+    const push = Math.min(2, (gh - pos.y - 0.6) / Math.max(gradMag, 1));
+    const gl = Math.hypot(n.x, n.z) || 1;
+    pos.x += (n.x / gl) * push; // normal's horizontal part points downhill
+    pos.z += (n.z / gl) * push;
+    if (vel.dot(n) < 0) vel.addScaledVector(n, -vel.dot(n));
+    gh = groundHeight(pos.x, pos.z);
+    if (gh > pos.y + 0.6) { pos.x = prevX; pos.z = prevZ; pos.y = Math.max(prevY, groundHeight(pos.x, pos.z)); gh = groundHeight(pos.x, pos.z); }
   }
   if (wasGrounded && !jumped) {
     if (gh < pos.y - 0.4) {
@@ -986,15 +1080,39 @@ function stepInner(dt: number) {
     }
   } else if (pos.y <= gh && vel.y < 2) {
     // Landing (not while rising through a slope after a jump/launch).
+    // Deep penetration (fell fast onto a steep face): push out downhill
+    // before snapping, so the car ends up on the surface, not in it.
+    if (gh - pos.y > 1.5) {
+      const n0 = groundNormal(pos.x, pos.z);
+      const gl = Math.hypot(n0.x, n0.z);
+      if (gl > 0.01) {
+        const push = Math.min(3, (gh - pos.y) * 0.6);
+        pos.x += (n0.x / gl) * push;
+        pos.z += (n0.z / gl) * push;
+        gh = groundHeight(pos.x, pos.z);
+      }
+    }
     if (airTime > 0.15) {
       // Near the slope's own pitch/roll counts as landed on the wheels —
       // landing back on the bowl wall aligned with it is a landing, not
       // a crash. Way off = overturned, stays that way until R.
+      // Exception, the steep-wall bug: past the slide angle the slope's
+      // pitch is 60-80°, so a perfectly upright car reads as "way off"
+      // and got marked overturned, then stuck to the wall. On a slide
+      // slope, judge against world up instead: upright-ish = you land
+      // and slide down; roof-down = overturned (and still slides).
       const sp = slopePitchRoll(pos.x, pos.z);
       const off = (a: number) => Math.abs(((a + Math.PI) % (Math.PI * 2)) - Math.PI);
       const norm = (a: number) => ((a + Math.PI) % (Math.PI * 2) + Math.PI * 2) % (Math.PI * 2) - Math.PI;
-      if (off(pitch - sp.pitch) < 0.9 && off(roll - sp.roll) < 0.9) {
-        pitch = sp.pitch; roll = sp.roll; overturned = false;
+      const steep = slopeAngle(groundNormal(pos.x, pos.z)) > SLOPE_DRIVE;
+      const landed = steep
+        ? off(pitch) < 1.1 && off(roll) < 1.1
+        : off(pitch - sp.pitch) < 0.9 && off(roll - sp.roll) < 0.9;
+      if (landed) {
+        // Don't snap pitch/roll to an 80° wall in one frame; grounded
+        // slope alignment eases the body over as it slides.
+        if (!steep) { pitch = sp.pitch; roll = sp.roll; }
+        overturned = false;
       } else {
         vel.x *= 0.45; vel.z *= 0.45;
         pitch = norm(pitch); roll = norm(roll);
@@ -1053,7 +1171,7 @@ const camLookPoint = new THREE.Vector3();
   r: Math.hypot(pos.x, pos.z), gh: groundHeight(pos.x, pos.z),
 });
 (window as unknown as { __teleport: (x: number, z: number, y: number) => void }).__teleport =
-  (x, z, y) => { pos.set(x, groundHeight(x, z), z); vel.set(0, 0, 0); yaw = y; yawVel = 0; pitch = roll = 0; overturned = false; grounded = true; };
+  (x, z, y) => { pos.set(x, groundHeight(x, z), z); vel.set(0, 0, 0); yaw = y; yawVel = 0; pitch = roll = 0; overturned = false; slideLatch = false; grounded = true; };
 (window as unknown as { __camPitch: () => number }).__camPitch = () => {
   const d = camera.getWorldDirection(new THREE.Vector3());
   return THREE.MathUtils.radToDeg(Math.asin(-d.y)); // degrees looking down
@@ -1184,7 +1302,9 @@ function frame() {
   if (fpsTime >= 0.5) { fps = Math.round(fpsFrames / fpsTime); fpsFrames = 0; fpsTime = 0; }
   // DOM writes only when the text actually changes — writing textContent
   // every frame forces style/layout work for nothing.
-  const statsText = `${fps} fps · drift ${Math.round(THREE.MathUtils.radToDeg(driftAngle))}°${grounded ? "" : " · air"}${overturned ? " · overturned — R to flip" : ""}`;
+  const sliding = grounded && !overturned && (slideLatch ||
+    slopeAuthority(slopeAngle(groundNormal(pos.x, pos.z))) < 0.5);
+  const statsText = `${fps} fps · drift ${Math.round(THREE.MathUtils.radToDeg(driftAngle))}°${grounded ? "" : " · air"}${sliding ? " · sliding — too steep to drive" : ""}${overturned ? " · overturned — R to flip" : ""}`;
   if (statsText !== lastStats) { lastStats = statsText; stats.textContent = statsText; }
   const speedKmh = Math.round(speed * 3.6);
   if (speedKmh !== lastSpeed) { lastSpeed = speedKmh; speedEl.textContent = String(speedKmh); }

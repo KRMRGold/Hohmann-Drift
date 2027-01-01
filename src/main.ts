@@ -1,7 +1,7 @@
 import * as THREE from "three";
 import "./style.css";
 
-// hohmanndrift v0.6.0 — movement prototype.
+// hohmanndrift v0.7.0 — movement prototype.
 // The whole point: drift into a turn and keep going, into a spin, out the
 // other side still moving. Velocity, facing, grip and rotation are separate
 // dials on purpose — real tire physics fights that move, so we fake it.
@@ -9,7 +9,7 @@ import "./style.css";
 type Tuning = {
   engine: number; accel: number; topSpeed: number; grip: number; driftGrip: number;
   steer: number; driftTurn: number; spin: number; jump: number;
-  airSpin: number; weight: number; camDist: number; camHeight: number; fovKick: number;
+  airSpin: number; airLevel: number; landingForgive: number; weight: number; camDist: number; camHeight: number; fovKick: number;
   camSpeedZoom: number; camMinDist: number; camSpinPull: number; camSmooth: number;
   camSpring: number; camDamping: number; camLookahead: number; camPitch: number;
   nose: number; bodyLength: number; bodyWidth: number; bodyHeight: number;
@@ -31,7 +31,7 @@ const CAM = {
 const DEFAULTS: Tuning = {
   engine: 60, accel: 1, topSpeed: 90, grip: 7, driftGrip: 0.5,
   steer: 2.15, driftTurn: 3.95, spin: 4.1, jump: 11,
-  airSpin: 7, weight: 4, camDist: 9.5, camHeight: 4.9, fovKick: 0,
+  airSpin: 7, airLevel: 1, landingForgive: 1, weight: 4, camDist: 9.5, camHeight: 4.9, fovKick: 0,
   ...CAM,
   nose: 1.3, bodyLength: 4.95, bodyWidth: 2.1, bodyHeight: 1.05,
   cabinPos: -0.05, cabinSize: 1.05, wheelSize: 1,
@@ -48,11 +48,11 @@ const tune: Tuning = { ...DEFAULTS };
 // angle, air time...), y multiplies the slider value. Flat at 1 = slider
 // behaves exactly as before. Shape sliders don't get graphs.
 type CurveKey = "engine" | "accel" | "grip" | "driftGrip" | "steer" | "driftTurn"
-  | "spin" | "jump" | "airSpin" | "weight" | "camDist" | "camHeight" | "fovKick" | "camPitch";
+  | "spin" | "jump" | "airSpin" | "airLevel" | "weight" | "camDist" | "camHeight" | "fovKick" | "camPitch";
 const CURVE_X: Record<CurveKey, string> = {
   engine: "speed", accel: "speed", grip: "speed", driftGrip: "drift angle",
   steer: "speed", driftTurn: "speed", spin: "drift angle",
-  jump: "hold time (gravity ×)", airSpin: "air time", weight: "speed",
+  jump: "hold time (gravity ×)", airSpin: "air time", airLevel: "air time", weight: "speed",
   camDist: "speed", camHeight: "speed", fovKick: "speed", camPitch: "speed",
 };
 type Pt = [number, number];
@@ -172,6 +172,8 @@ const SLIDERS: [keyof Tuning, string, number, number, number][] = [
   ["spin", "Spin continuation", 0, 5, 0.05],
   ["jump", "Jump", 3, 20, 0.25],
   ["airSpin", "Air roll / flip speed", 1, 10, 0.1],
+  ["airLevel", "Air leveling (wheels-down help)", 0, 3, 0.05],
+  ["landingForgive", "Landing forgiveness", 0, 2, 0.05],
   ["weight", "Weight (higher = heavier)", 0.5, 8, 0.1],
 ];
 const ARENA_SLIDERS: [keyof Tuning, string, number, number, number][] = [
@@ -1006,12 +1008,51 @@ function stepInner(dt: number) {
     if (down("KeyE")) rollVel -= airSpinNow * dt;
     if (down("KeyR")) pitchVel -= airSpinNow * dt;
     if (down("KeyF")) pitchVel += airSpinNow * dt;
-    rollVel *= Math.exp(-0.7 * dt); pitchVel *= Math.exp(-0.7 * dt);
-    roll += rollVel * dt; pitch += pitchVel * dt;
-    if (!down("KeyQ", "KeyE", "KeyR", "KeyF") && Math.abs(pitch) < 1.4 && Math.abs(roll) < 1.4) {
-      pitch += (0 - pitch) * Math.min(1, 0.55 * dt);
-      roll += (0 - roll) * Math.min(1, 0.55 * dt);
+    // Landing forgiveness, part 1: wheels-down magnetism in the air.
+    // A spring torque toward the nearest upright (pitch/roll error
+    // wrapped to ±π, so a completed flip settles instead of unwinding),
+    // strongest on pitch — landing on the nose or tail should tip back
+    // onto the wheels, that's the ask. Guards so it never fights intent:
+    // holding a flip/roll key turns it off entirely, fast rotation
+    // (mid-flip) fades it out, and past ~126° off upright (roof-down)
+    // there's no torque at all — it won't magically un-flip you.
+    // Near the ground and falling it ramps up and angular damping
+    // rises with it, so the last moment settles instead of bouncing
+    // into a roof landing. Air leveling slider = overall strength
+    // (0 = old raw physics), its curve shapes it over air time;
+    // Landing forgiveness scales the near-ground ramp + landing window.
+    const wrapPi = (a: number) => Math.atan2(Math.sin(a), Math.cos(a));
+    const clearance = pos.y - groundHeight(pos.x, pos.z);
+    const nearGround = vel.y < 0
+      ? THREE.MathUtils.clamp(1 - clearance / 10, 0, 1) : 0;
+    const flipping = down("KeyQ", "KeyE", "KeyR", "KeyF");
+    const levelNow = flipping ? 0
+      : tune.airLevel * curveMul("airLevel", airTime / 1.5)
+        * (1 + nearGround * 1.6 * tune.landingForgive);
+    // PD spring, not just a pull: the derivative term brakes rotation
+    // as you approach upright, so releasing a flip at nose-down doesn't
+    // carry momentum through level into a roof landing. Releasing the
+    // key is the intent signal — while held, none of this applies.
+    const dampRate = flipping ? 0.7
+      : 0.7 + Math.min(tune.airLevel, 1.5) * 0.9
+        + nearGround * 2.2 * tune.landingForgive * Math.min(tune.airLevel, 1.5);
+    rollVel *= Math.exp(-dampRate * dt); pitchVel *= Math.exp(-dampRate * dt);
+    if (levelNow > 0) {
+      const lvl = Math.min(levelNow, 2);
+      const torque = (err: number, velNow: number, kp: number, kd: number) => {
+        if (Math.abs(err) > 2.2) return 0; // roof-down: no rescue
+        const spinFade = THREE.MathUtils.clamp(1 - Math.abs(velNow) / 9, 0.25, 1);
+        return (err * kp * spinFade - velNow * kd) * lvl;
+      };
+      pitchVel += torque(wrapPi(-pitch), pitchVel, 22, 6) * dt;
+      rollVel += torque(wrapPi(-roll), rollVel, 11, 4) * dt;
     }
+    // Cap flip/roll speed (~2 flips/sec at default) so a held key can't
+    // build rotation no landing could ever catch.
+    const maxSpin = tune.airSpin * 1.8;
+    pitchVel = THREE.MathUtils.clamp(pitchVel, -maxSpin, maxSpin);
+    rollVel = THREE.MathUtils.clamp(rollVel, -maxSpin, maxSpin);
+    roll += rollVel * dt; pitch += pitchVel * dt;
     yaw += yawVel * dt; // spin carries into the air
     // Jump curve = gravity multiplier over hold time while Space is held and
     // rising. Dip it mid-curve for hang time. Letting go early = heavier
@@ -1105,13 +1146,25 @@ function stepInner(dt: number) {
       const off = (a: number) => Math.abs(((a + Math.PI) % (Math.PI * 2)) - Math.PI);
       const norm = (a: number) => ((a + Math.PI) % (Math.PI * 2) + Math.PI * 2) % (Math.PI * 2) - Math.PI;
       const steep = slopeAngle(groundNormal(pos.x, pos.z)) > SLOPE_DRIVE;
+      // Landing forgiveness, part 2: the wheels-down window widens
+      // with the slider (default 1: pitch ~80° off still counts, so a
+      // nose/tail landing tips onto the wheels instead of overturning;
+      // 0 = the old ~52° window). Pitch gets more slack than roll.
+      const forgive = tune.landingForgive;
       const landed = steep
-        ? off(pitch) < 1.1 && off(roll) < 1.1
-        : off(pitch - sp.pitch) < 0.9 && off(roll - sp.roll) < 0.9;
+        ? off(pitch) < 1.1 + 0.3 * forgive && off(roll) < 1.1 + 0.2 * forgive
+        : off(pitch - sp.pitch) < 0.9 + 0.5 * forgive
+          && off(roll - sp.roll) < 0.9 + 0.35 * forgive;
       if (landed) {
         // Don't snap pitch/roll to an 80° wall in one frame; grounded
-        // slope alignment eases the body over as it slides.
-        if (!steep) { pitch = sp.pitch; roll = sp.roll; }
+        // slope alignment eases the body over as it slides. On flat-ish
+        // ground keep a slice of the landing angle so a nose-first
+        // touchdown visibly tips down onto the wheels instead of
+        // teleporting level — grounded alignment (14/s) eats the rest.
+        if (!steep) {
+          pitch = sp.pitch + norm(pitch - sp.pitch) * 0.35;
+          roll = sp.roll + norm(roll - sp.roll) * 0.35;
+        }
         overturned = false;
       } else {
         vel.x *= 0.45; vel.z *= 0.45;

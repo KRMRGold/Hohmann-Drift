@@ -1,7 +1,7 @@
 import * as THREE from "three";
 import "./style.css";
 
-// hohmanndrift v0.11.3 — movement prototype.
+// hohmanndrift v0.12.0 — movement prototype.
 // The whole point: drift into a turn and keep going, into a spin, out the
 // other side still moving. Velocity, facing, grip and rotation are separate
 // dials on purpose — real tire physics fights that move, so we fake it.
@@ -17,6 +17,7 @@ type Tuning = {
   arenaSize: number; wallHeight: number; wallSteepness: number; rampHeight: number;
   waterSkip: number; smoke: number; windLines: number;
   sunAzimuth: number; sunElevation: number;
+  roadWidth: number; roadBank: number; guardrails: number;
 };
 // Camera defaults stay near-fixed: speed/spin pullback is a slow drift of
 // a unit or so, not a pump on every throttle or steering input.
@@ -46,6 +47,8 @@ const DEFAULTS: Tuning = {
   waterSkip: 30, smoke: 1, windLines: 1,
   // Movable sun, game-engine style: compass direction + height in the sky.
   sunAzimuth: 35, sunElevation: 42,
+  // Spline road: width, auto-banking amount into turns, low guardrails.
+  roadWidth: 15, roadBank: 1, guardrails: 1,
 };
 const tune: Tuning = { ...DEFAULTS };
 
@@ -215,6 +218,11 @@ const CAMERA_SLIDERS: SliderDef[] = [
   ["camDamping", "Camera spring damping (1 = critical)", 0.3, 1.8, 0.05, "Under 1 = bouncy overshoot, over 1 = sluggish."],
   ["camLookahead", "Camera lookahead (velocity)", 0, 0.6, 0.02, "Aims ahead of where you're moving. 0 = at the car."],
   ["camPitch", "Camera pitch (degrees down)", 0, 40, 0.5, "How far down the camera tilts."],
+];
+const ROAD_SLIDERS: SliderDef[] = [
+  ["roadWidth", "Road width", 9, 24, 0.5, "How wide the spiral tower road is."],
+  ["roadBank", "Road banking into turns", 0, 2, 0.05, "How much the road tilts into its turns, Speed Racer style. 0 = flat."],
+  ["guardrails", "Guardrails (0 = off)", 0, 1, 1, "Low rails on the elevated road. Jump them if you want off."],
 ];
 const SKY_SLIDERS: SliderDef[] = [
   ["sunAzimuth", "Sun direction (azimuth)", 0, 360, 1, "Compass direction the sun sits in. Shadows swing with it."],
@@ -404,19 +412,241 @@ function rampHeightAt(x: number, z: number): number {
   }
   return h;
 }
-function groundHeight(x: number, z: number): number {
+function baseGroundHeight(x: number, z: number): number {
   return Math.max(bowlHeight(x, z), rampHeightAt(x, z));
 }
-// Surface normal from the height gradient. Gradient is clamped so the
-// near-vertical lip reads as ~80 degrees, not a wall you stick to.
-const _n = new THREE.Vector3();
-function groundNormal(x: number, z: number): THREE.Vector3 {
+
+// --- spline road: spiral tower + elevated tight turns --------------------
+// Lean road system, the way racing games do it: the road is a curve
+// through control points (Catmull-Rom spline), and everything else is
+// generated from samples along it — ribbon mesh with banking, guardrails,
+// support pillars, and collision. No editor yet; points live in code.
+// First track: entry ramp off the bowl floor (west side, heading west),
+// a 2.5-turn spiral tower you drift up, then elevated tight S-turns
+// descending back to the floor. Falling/jumping off just lands in the
+// bowl — the road is a surface layered over the heightfield, not a
+// separate world.
+//
+// Collision is a surface query, not a heightfield: the spiral loops over
+// itself, so one (x,z) has several road heights. surfaceAt(x,z,refY)
+// picks the highest road level at or just below refY (the car's height)
+// — driving under the tower stays on the floor, falling onto a loop
+// lands on that loop, and the descent crossing over the entry is just
+// another level. Banking is automatic from curvature (tilt into the
+// turn, outer edge raised), scaled by the Road banking slider.
+type RoadSample = {
+  x: number; y: number; z: number; s: number;
+  tx: number; ty: number; tz: number;      // tangent
+  sx: number; sy: number; sz: number;      // banked side (right of travel)
+  nx: number; ny: number; nz: number;      // banked surface normal
+  bank: number;
+};
+let roadSamples: RoadSample[] = [];
+let roadLength = 0, roadTopY = 0;
+const ROAD_CELL = 24;
+let roadGrid = new Map<string, number[]>();
+const roadHalf = () => tune.roadWidth / 2;
+
+function roadControlPoints(): THREE.Vector3[] {
+  const as = arenaScale();
+  const pts: THREE.Vector3[] = [];
+  const add = (x: number, y: number, z: number) =>
+    pts.push(new THREE.Vector3(x * as, y * as, z * as));
+  // Entry: straight off the floor heading west, climbing gently into the
+  // tangent point at the south side of the tower.
+  add(38, 0, -51); add(0, 0, -51); add(-38, 0.4, -51); add(-71, 1.6, -51);
+  // Spiral tower: center (-105,-85), radius 34, 2.5 turns, +24 height
+  // per turn (~11% grade — drift up it, don't crawl). Starts at the
+  // south point heading west, exits at the north point heading east.
+  const cx = -105, cz = -85, r = 34, turns = 2.5, risePerTurn = 24;
+  const steps = Math.round(turns * 24); // control point every 15 degrees
+  for (let i = 0; i <= steps; i++) {
+    const phi = -(i / steps) * turns * Math.PI * 2;
+    add(cx + r * Math.sin(phi), 3 + (i / steps) * turns * risePerTurn,
+      cz + r * Math.cos(phi));
+  }
+  // Elevated tight turns down: east along the north, a hairpin, back
+  // west, over the entry straight (overpass), then S-curves to the floor.
+  add(-68, 61, -118); add(-30, 56, -116); add(0, 51, -123);
+  add(18, 46, -141); add(11, 41, -161); add(-11, 36, -170);
+  add(-37, 32, -163); add(-52, 28, -145); add(-49, 23, -119);
+  add(-31, 18, -101); add(-2, 13.5, -103); add(22, 9, -115);
+  add(43, 5, -131); add(60, 1.6, -148); add(82, 0, -156); add(112, 0, -158);
+  return pts;
+}
+
+function buildRoadSamples() {
+  const curve = new THREE.CatmullRomCurve3(roadControlPoints(), false, "centripetal");
+  roadLength = curve.getLength();
+  const count = Math.max(64, Math.ceil(roadLength / 2));
+  const raw: { p: THREE.Vector3; t: THREE.Vector3; bank: number }[] = [];
+  for (let i = 0; i <= count; i++) {
+    const u = i / count;
+    raw.push({ p: curve.getPointAt(u), t: curve.getTangentAt(u).normalize(), bank: 0 });
+  }
+  // Auto-bank from curvature: signed turn rate along the right side.
+  // tan(bank) ~ v^2/(gR) in real games; here a tuned constant + clamp,
+  // smoothed over ~18 units so banking eases in/out of turns instead of
+  // snapping, and faded flat at both ends where the road meets the floor.
+  const ds = roadLength / count;
+  for (let i = 0; i <= count; i++) {
+    const a = raw[Math.max(0, i - 1)].t, b = raw[Math.min(count, i + 1)].t;
+    const t = raw[i].t;
+    // Right side of travel (screen right when facing the tangent).
+    let sx = -t.z, sz = t.x; // right of travel = tangent x up
+    const sl = Math.hypot(sx, sz) || 1; sx /= sl; sz /= sl;
+    const kappa = ((b.x - a.x) * sx + (b.z - a.z) * sz) / (2 * ds);
+    raw[i].bank = THREE.MathUtils.clamp(Math.atan(kappa * 26), -0.45, 0.45)
+      * tune.roadBank;
+  }
+  for (let pass = 0; pass < 3; pass++) {
+    const prev = raw.map((r) => r.bank);
+    for (let i = 0; i <= count; i++) {
+      let sum = 0, n = 0;
+      for (let j = -4; j <= 4; j++) {
+        const k = i + j;
+        if (k >= 0 && k <= count) { sum += prev[k]; n++; }
+      }
+      raw[i].bank = sum / n;
+    }
+  }
+  roadSamples = raw.map((r, i) => {
+    const s = (i / count) * roadLength;
+    const endFade = THREE.MathUtils.clamp(
+      Math.min(s, roadLength - s) / 45, 0, 1);
+    const bank = r.bank * endFade;
+    const t = r.t;
+    // Unbanked frame: side = right of travel, normal = side x tangent.
+    let sx = -t.z, sz = t.x; // right of travel = tangent x up
+    const sl = Math.hypot(sx, sz) || 1; sx /= sl; sz /= sl;
+    // n0 = cross(side, tangent) with side=(sx,0,sz)
+    let nx = -sz * t.y, ny = sz * t.x - sx * t.z, nz = sx * t.y;
+    const nl = Math.hypot(nx, ny, nz) || 1; nx /= nl; ny /= nl; nz /= nl;
+    if (ny < 0) { nx = -nx; ny = -ny; nz = -nz; }
+    // Rotate side/normal around the tangent by the bank angle: normal
+    // leans into the turn, outer edge rises, inner edge drops.
+    const cb = Math.cos(bank), sb = Math.sin(bank);
+    return {
+      x: r.p.x, y: r.p.y, z: r.p.z, s,
+      tx: t.x, ty: t.y, tz: t.z,
+      sx: sx * cb - nx * sb, sy: -ny * sb, sz: sz * cb - nz * sb,
+      nx: sx * sb + nx * cb, ny: ny * cb, nz: sz * sb + nz * cb,
+      bank,
+    };
+  });
+  roadTopY = Math.max(...roadSamples.map((r) => r.y));
+  // Spatial hash of segments so a surface query only tests nearby road.
+  roadGrid = new Map();
+  const pad = roadHalf() + 3;
+  for (let i = 0; i < roadSamples.length - 1; i++) {
+    const a = roadSamples[i], b = roadSamples[i + 1];
+    const x0 = Math.floor((Math.min(a.x, b.x) - pad) / ROAD_CELL);
+    const x1 = Math.floor((Math.max(a.x, b.x) + pad) / ROAD_CELL);
+    const z0 = Math.floor((Math.min(a.z, b.z) - pad) / ROAD_CELL);
+    const z1 = Math.floor((Math.max(a.z, b.z) + pad) / ROAD_CELL);
+    for (let gx = x0; gx <= x1; gx++) for (let gz = z0; gz <= z1; gz++) {
+      const key = `${gx},${gz}`;
+      const cell = roadGrid.get(key);
+      if (cell) cell.push(i); else roadGrid.set(key, [i]);
+    }
+  }
+}
+
+type RoadHit = {
+  h: number; lat: number; s: number; centerY: number;
+  nx: number; ny: number; nz: number;
+  sideX: number; sideZ: number; tanX: number; tanZ: number;
+};
+const _roadHit: RoadHit = {
+  h: 0, lat: 0, s: 0, centerY: 0, nx: 0, ny: 1, nz: 0,
+  sideX: 1, sideZ: 0, tanX: 0, tanZ: 1,
+};
+// Nearest road level at or just below refY, within maxLat of the center
+// line. Returns the shared hit object (read it immediately) or null.
+function roadQuery(x: number, z: number, refY: number, maxLat: number): RoadHit | null {
+  if (!roadSamples.length) return null;
+  const cell = roadGrid.get(
+    `${Math.floor(x / ROAD_CELL)},${Math.floor(z / ROAD_CELL)}`);
+  if (!cell) return null;
+  let best: RoadHit | null = null;
+  for (const i of cell) {
+    const a = roadSamples[i], b = roadSamples[i + 1];
+    const abx = b.x - a.x, abz = b.z - a.z;
+    const lenSq = abx * abx + abz * abz || 1;
+    const t = THREE.MathUtils.clamp(((x - a.x) * abx + (z - a.z) * abz) / lenSq, 0, 1);
+    const cx = a.x + abx * t, cz = a.z + abz * t;
+    const dx = x - cx, dz = z - cz;
+    const dist = Math.hypot(dx, dz);
+    if (dist > maxLat) continue;
+    // Signed lateral offset, positive toward the right of travel.
+    let sideX = a.sx + (b.sx - a.sx) * t, sideZ = a.sz + (b.sz - a.sz) * t;
+    const sl = Math.hypot(sideX, sideZ) || 1; sideX /= sl; sideZ /= sl;
+    const lat = dx * sideX + dz * sideZ;
+    if (Math.abs(lat) > maxLat) continue;
+    const centerY = a.y + (b.y - a.y) * t;
+    const bank = a.bank + (b.bank - a.bank) * t;
+    // Banked surface height at this lateral offset (outer edge raised).
+    const h = centerY - lat * Math.tan(bank);
+    // The level rule: only road at or just below the reference height
+    // counts, and the highest such level wins. 1.2 of step-up tolerance
+    // covers climbing the grade/banking between substeps without ever
+    // snapping up onto a loop overhead.
+    if (h > refY + 1.2) continue;
+    if (best && h <= best.h) continue;
+    best = _roadHit;
+    best.h = h; best.lat = lat; best.centerY = centerY;
+    best.s = a.s + (b.s - a.s) * t;
+    best.nx = a.nx + (b.nx - a.nx) * t;
+    best.ny = a.ny + (b.ny - a.ny) * t;
+    best.nz = a.nz + (b.nz - a.nz) * t;
+    const nl = Math.hypot(best.nx, best.ny, best.nz) || 1;
+    best.nx /= nl; best.ny /= nl; best.nz /= nl;
+    best.sideX = sideX; best.sideZ = sideZ;
+    best.tanX = a.tx + (b.tx - a.tx) * t;
+    best.tanZ = a.tz + (b.tz - a.tz) * t;
+  }
+  return best;
+}
+
+type Surface = {
+  h: number; nx: number; ny: number; nz: number;
+  road: boolean; lat: number; s: number;
+};
+const _surf: Surface = { h: 0, nx: 0, ny: 1, nz: 0, road: false, lat: 0, s: 0 };
+// The surface under (x,z) for something at height refY: road level if
+// one is there, else the bowl/ramp heightfield. Shared result object —
+// read immediately, like groundNormal's.
+function surfaceAt(x: number, z: number, refY: number): Surface {
+  const base = baseGroundHeight(x, z);
+  const hit = roadQuery(x, z, refY, roadHalf());
+  if (hit && hit.h >= base - 0.1) {
+    _surf.h = hit.h; _surf.nx = hit.nx; _surf.ny = hit.ny; _surf.nz = hit.nz;
+    _surf.road = true; _surf.lat = hit.lat; _surf.s = hit.s;
+    return _surf;
+  }
   const e = 0.4;
-  let gx = (groundHeight(x + e, z) - groundHeight(x - e, z)) / (2 * e);
-  let gz = (groundHeight(x, z + e) - groundHeight(x, z - e)) / (2 * e);
+  let gx = (baseGroundHeight(x + e, z) - baseGroundHeight(x - e, z)) / (2 * e);
+  let gz = (baseGroundHeight(x, z + e) - baseGroundHeight(x, z - e)) / (2 * e);
   const g = Math.hypot(gx, gz), maxG = Math.tan(THREE.MathUtils.degToRad(80));
   if (g > maxG) { gx *= maxG / g; gz *= maxG / g; }
-  return _n.set(-gx, 1, -gz).normalize();
+  const nl = Math.hypot(gx, 1, gz);
+  _surf.h = base; _surf.nx = -gx / nl; _surf.ny = 1 / nl; _surf.nz = -gz / nl;
+  _surf.road = false; _surf.lat = 0; _surf.s = 0;
+  return _surf;
+}
+// refY defaults to -Infinity = heightfield only (no road), so callers
+// that don't know a height can't accidentally snap onto the tower.
+function groundHeight(x: number, z: number, refY = -Infinity): number {
+  return surfaceAt(x, z, refY).h;
+}
+// Surface normal. On the road it's the banked road normal (finite
+// differences would explode at the road edge); on the heightfield it's
+// the height gradient, clamped so the near-vertical lip reads as ~80
+// degrees, not a wall you stick to.
+const _n = new THREE.Vector3();
+function groundNormal(x: number, z: number, refY = -Infinity): THREE.Vector3 {
+  const surf = surfaceAt(x, z, refY);
+  return _n.set(surf.nx, surf.ny, surf.nz);
 }
 
 // --- slope limits --------------------------------------------------------
@@ -494,6 +724,148 @@ const pond = { x: -47, z: 61, r: 27 };
 let waterMat: THREE.MeshLambertMaterial | null = null;
 const inPond = (x: number, z: number) =>
   Math.hypot(x - pond.x, z - pond.z) < pond.r;
+
+// Road ribbon mesh + skirts + low guardrails + support pillars, all
+// generated from the same samples collision uses, so what you see is
+// exactly what you drive on. Asphalt texture is procedural: red edge
+// bands, white lines, center dashes (v repeats along the road).
+const roadPillars: { x: number; z: number; r: number; top: number }[] = [];
+let roadTex: THREE.CanvasTexture | null = null;
+function roadTexture(): THREE.CanvasTexture {
+  if (roadTex) return roadTex;
+  const c = document.createElement("canvas");
+  c.width = c.height = 256;
+  const g = c.getContext("2d")!;
+  g.fillStyle = "#2e3138"; g.fillRect(0, 0, 256, 256);
+  g.fillStyle = "#353a42"; g.fillRect(32, 0, 192, 256);
+  g.fillStyle = "#e63b2e"; g.fillRect(0, 0, 16, 256); g.fillRect(240, 0, 16, 256);
+  g.fillStyle = "#f2f0ea"; g.fillRect(20, 0, 6, 256); g.fillRect(230, 0, 6, 256);
+  g.fillStyle = "#ffd23c"; g.fillRect(124, 0, 8, 118); // center dash
+  roadTex = new THREE.CanvasTexture(c);
+  roadTex.wrapS = roadTex.wrapT = THREE.RepeatWrapping;
+  roadTex.anisotropy = 4;
+  roadTex.colorSpace = THREE.SRGBColorSpace;
+  return roadTex;
+}
+function buildRoadMesh(group: THREE.Group) {
+  buildRoadSamples();
+  roadPillars.length = 0;
+  const half = roadHalf();
+  const samples = roadSamples;
+  // Deck ribbon.
+  const dp: number[] = [], duv: number[] = [], di: number[] = [];
+  for (const sm of samples) {
+    dp.push(sm.x - sm.sx * half, sm.y - sm.sy * half, sm.z - sm.sz * half,
+            sm.x + sm.sx * half, sm.y + sm.sy * half, sm.z + sm.sz * half);
+    duv.push(0, sm.s / 14, 1, sm.s / 14);
+  }
+  for (let i = 0; i < samples.length - 1; i++) {
+    const a = i * 2;
+    di.push(a, a + 2, a + 1, a + 2, a + 3, a + 1);
+  }
+  const deckGeo = new THREE.BufferGeometry();
+  deckGeo.setAttribute("position", new THREE.Float32BufferAttribute(dp, 3));
+  deckGeo.setAttribute("uv", new THREE.Float32BufferAttribute(duv, 2));
+  deckGeo.setIndex(di);
+  deckGeo.computeVertexNormals();
+  const deck = new THREE.Mesh(deckGeo,
+    new THREE.MeshLambertMaterial({ map: roadTexture(), side: THREE.DoubleSide }));
+  deck.castShadow = deck.receiveShadow = true;
+  group.add(deck);
+  // Edge skirts (deck thickness) + low guardrail ribbons where elevated.
+  const skirtP: number[] = [], skirtI: number[] = [];
+  const railP: number[] = [], railI: number[] = [];
+  const quad = (arr: number[], idx: number[],
+    p1: number[], p2: number[], p3: number[], p4: number[]) => {
+    const base = arr.length / 3;
+    arr.push(...p1, ...p2, ...p3, ...p4);
+    idx.push(base, base + 2, base + 1, base + 2, base + 3, base + 1);
+  };
+  for (let i = 0; i < samples.length - 1; i++) {
+    const a = samples[i], b = samples[i + 1];
+    for (const sideSign of [-1, 1]) {
+      const ea = [a.x + sideSign * a.sx * half, a.y + sideSign * a.sy * half,
+        a.z + sideSign * a.sz * half];
+      const eb = [b.x + sideSign * b.sx * half, b.y + sideSign * b.sy * half,
+        b.z + sideSign * b.sz * half];
+      quad(skirtP, skirtI, ea, eb,
+        [ea[0], ea[1] - 1.4, ea[2]], [eb[0], eb[1] - 1.4, eb[2]]);
+      // Rails only where the road is up in the air — entry/exit stay
+      // open so you can merge on/off the floor, and jumping a rail is
+      // always an option (no rail collision while airborne).
+      if (tune.guardrails > 0 && a.y > 5 && b.y > 5) {
+        quad(railP, railI,
+          [ea[0], ea[1] + 0.12, ea[2]], [eb[0], eb[1] + 0.12, eb[2]],
+          [ea[0], ea[1] + 0.85, ea[2]], [eb[0], eb[1] + 0.85, eb[2]]);
+      }
+    }
+  }
+  const skirtGeo = new THREE.BufferGeometry();
+  skirtGeo.setAttribute("position", new THREE.Float32BufferAttribute(skirtP, 3));
+  skirtGeo.setIndex(skirtI);
+  skirtGeo.computeVertexNormals();
+  const skirt = new THREE.Mesh(skirtGeo,
+    new THREE.MeshLambertMaterial({ color: 0x22252c, side: THREE.DoubleSide }));
+  skirt.castShadow = true;
+  group.add(skirt);
+  if (railP.length) {
+    const railGeo = new THREE.BufferGeometry();
+    railGeo.setAttribute("position", new THREE.Float32BufferAttribute(railP, 3));
+    railGeo.setIndex(railI);
+    railGeo.computeVertexNormals();
+    const rail = new THREE.Mesh(railGeo, new THREE.MeshLambertMaterial({
+      color: 0xe63b2e, side: THREE.DoubleSide, emissive: 0x400a06 }));
+    rail.castShadow = true;
+    group.add(rail);
+  }
+  // Support pillars under the elevated road + the tower's central
+  // column. They have simple circle collision (below) so driving under
+  // the tower doesn't ghost through concrete.
+  const concrete = new THREE.MeshLambertMaterial({ color: 0xb8bcc4 });
+  for (let i = 8; i < samples.length - 4; i += 16) {
+    const sm = samples[i];
+    if (sm.y < 9) continue;
+    // No pillar where another road level runs underneath — a pillar for
+    // an upper spiral loop would stand in the middle of the loop below.
+    // Those levels hang off the central column spokes instead.
+    const below = roadQuery(sm.x, sm.z, sm.y - 3, roadHalf());
+    if (below && below.h > baseGroundHeight(sm.x, sm.z) + 0.3) continue;
+    const pillar = new THREE.Mesh(new THREE.BoxGeometry(3, sm.y, 3), concrete);
+    pillar.position.set(sm.x, sm.y / 2 - 0.7, sm.z);
+    pillar.castShadow = pillar.receiveShadow = true;
+    group.add(pillar);
+    roadPillars.push({ x: sm.x, z: sm.z, r: 2.1, top: sm.y - 1 });
+  }
+  // Spokes from the tower column out to the spiral deck, quarter-turn
+  // spacing, tucked under the deck so they clear the loop below.
+  const as0 = arenaScale();
+  for (let i = 0; i < samples.length; i += 27) {
+    const sm = samples[i];
+    const dx = sm.x + 105 * as0, dz = sm.z + 85 * as0;
+    const distC = Math.hypot(dx, dz);
+    if (sm.y < 8 || distC < 24 * as0 || distC > 44 * as0) continue;
+    const spoke = new THREE.Mesh(
+      new THREE.BoxGeometry(distC, 1.4, 2.2), concrete);
+    spoke.position.set(-105 * as0 + dx / 2, sm.y - 1.4, -85 * as0 + dz / 2);
+    spoke.rotation.y = -Math.atan2(dz, dx);
+    spoke.castShadow = true;
+    group.add(spoke);
+  }
+  const as = arenaScale();
+  const towerH = roadTopY + 5;
+  const column = new THREE.Mesh(
+    new THREE.CylinderGeometry(6.5 * as, 7.5 * as, towerH, 20), concrete);
+  column.position.set(-105 * as, towerH / 2, -85 * as);
+  column.castShadow = column.receiveShadow = true;
+  group.add(column);
+  const cap = new THREE.Mesh(
+    new THREE.CylinderGeometry(9 * as, 9 * as, 1.6, 20),
+    new THREE.MeshLambertMaterial({ color: 0xe63b2e }));
+  cap.position.set(-105 * as, towerH + 0.8, -85 * as);
+  cap.castShadow = true;
+  group.add(cap);
+  roadPillars.push({ x: -105 * as, z: -85 * as, r: 7.2 * as, top: towerH });
+}
 
 let arenaGroup: THREE.Group | null = null;
 function buildArena() {
@@ -581,6 +953,8 @@ function buildArena() {
     mesh.castShadow = mesh.receiveShadow = true;
     arenaGroup.add(mesh);
   }
+  // Spline road: spiral tower + elevated tight turns (west/north side).
+  buildRoadMesh(arenaGroup);
   // Pond: deep disc under a translucent surface + a pale rim ring.
   pond.r = THREE.MathUtils.clamp(R * 0.15, 16, 42);
   pond.x = R * 0.36; pond.z = R * 0.38; // east side: south approach is clear of ramps
@@ -693,7 +1067,7 @@ function updateProps(dt: number) {
     pr.wasInPond = pondHere;
     pr.vel.y -= 22 * dt;
     m.addScaledVector(pr.vel, dt);
-    const gh = groundHeight(m.x, m.z);
+    const gh = groundHeight(m.x, m.z, m.y);
     const floor = pondHere && pr.kind === "cone"
       ? Math.max(gh + pr.rest, WATER_Y + 0.18) // cones float
       : gh + pr.rest;
@@ -1094,6 +1468,9 @@ let slideLatch = false;
 // Water: sinkAmt eases 0..1 while crawling in the pond too slow to
 // plane; skipping is true during a skip hop for the HUD.
 let sinkAmt = 0, skipping = false;
+// On the spline road right now (grounded on a road level), for the HUD,
+// guardrail collision, and headless tests.
+let onRoad = false, roadS = 0, roadLat = 0;
 const keys = new Set<string>();
 addEventListener("keydown", (e) => {
   if (e.code === "Tab") { e.preventDefault(); inspector.classList.toggle("hidden"); }
@@ -1116,6 +1493,7 @@ function reset() {
   overturned = false;
   slideLatch = false;
   sinkAmt = 0; skipping = false;
+  onRoad = false; roadS = 0; roadLat = 0;
   resetProps();
 }
 
@@ -1126,7 +1504,7 @@ function reset() {
 // every caller reads it immediately, so no per-call allocation.
 const _slope = { pitch: 0, roll: 0 };
 function slopePitchRoll(x: number, z: number): { pitch: number; roll: number } {
-  const n = groundNormal(x, z);
+  const n = groundNormal(x, z, pos.y);
   const gx = -n.x / n.y, gz = -n.z / n.y; // height gradient
   const slopeFwd = gx * Math.sin(yaw) + gz * Math.cos(yaw);
   const slopeSide = gx * Math.cos(yaw) - gz * Math.sin(yaw);
@@ -1137,7 +1515,7 @@ function slopePitchRoll(x: number, z: number): { pitch: number; roll: number } {
 
 function flipUpright() {
   const s = slopePitchRoll(pos.x, pos.z);
-  const n = groundNormal(pos.x, pos.z);
+  const n = groundNormal(pos.x, pos.z, pos.y);
   const steep = slopeAngle(n) > SLOPE_DRIVE;
   // On a steep wall, "upright" is world-up, not wall-aligned, and the
   // hop goes out along the normal (away from the wall) so you clear it
@@ -1169,7 +1547,7 @@ let lastSpeed = -1;
 const outputs = new Map<keyof Tuning, HTMLOutputElement>();
 const inputs = new Map<keyof Tuning, HTMLInputElement>();
 function refreshSliders() {
-  for (const [key] of [...SHAPE_SLIDERS, ...SLIDERS, ...ARENA_SLIDERS, ...CAMERA_SLIDERS, ...SKY_SLIDERS]) {
+  for (const [key] of [...SHAPE_SLIDERS, ...SLIDERS, ...ARENA_SLIDERS, ...ROAD_SLIDERS, ...CAMERA_SLIDERS, ...SKY_SLIDERS]) {
     inputs.get(key)!.value = String(tune[key]);
     outputs.get(key)!.textContent = tune[key].toFixed(2).replace(/\.?0+$/, "");
   }
@@ -1377,7 +1755,7 @@ function refreshSliders() {
       // Rebuilding geometry on every input tick hitches while dragging;
       // coalesce to at most one rebuild per frame.
       if (list === SHAPE_SLIDERS) queueRebuild("car");
-      if (list === ARENA_SLIDERS) queueRebuild("arena");
+      if (list === ARENA_SLIDERS || list === ROAD_SLIDERS) queueRebuild("arena");
       if (list === SKY_SLIDERS) updateSky();
       refreshSliders();
     };
@@ -1389,7 +1767,7 @@ function refreshSliders() {
       if (key in CURVE_X)
         curves[key as CurveKey] = savedDefault.curves[key as CurveKey].map((p) => [...p] as Pt);
       if (list === SHAPE_SLIDERS) buildCar();
-      if (list === ARENA_SLIDERS) buildArena();
+      if (list === ARENA_SLIDERS || list === ROAD_SLIDERS) buildArena();
       if (list === SKY_SLIDERS) updateSky();
       refreshSliders(); drawCurve();
     };
@@ -1418,6 +1796,7 @@ function refreshSliders() {
   addSliders(SHAPE_SLIDERS, "Car shape \u2014 nose first", "shape", true);
   addSliders(SLIDERS, "Driving", "driving", true);
   addSliders(ARENA_SLIDERS, "Arena — bowl + ramps", "arena", false);
+  addSliders(ROAD_SLIDERS, "Roads — spiral tower", "roads", false);
   addSliders(CAMERA_SLIDERS, "Camera", "camera", false);
   addSliders(SKY_SLIDERS, "Sky — sun", "sky", false);
   {
@@ -1549,7 +1928,7 @@ function stepInner(dt: number) {
   // Slope under the car decides how much of a driving surface this is.
   // Copied out of groundNormal's shared result: slopePitchRoll below
   // calls it again and would overwrite the normal mid-step.
-  const groundN = grounded ? _groundN.copy(groundNormal(pos.x, pos.z)) : null;
+  const groundN = grounded ? _groundN.copy(groundNormal(pos.x, pos.z, pos.y)) : null;
   if (groundN) {
     const angle = slopeAngle(groundN);
     if (angle > THREE.MathUtils.degToRad(58)) slideLatch = true;
@@ -1658,7 +2037,7 @@ function stepInner(dt: number) {
     // (0 = old raw physics), its curve shapes it over air time;
     // Landing forgiveness scales the near-ground ramp + landing window.
     const wrapPi = (a: number) => Math.atan2(Math.sin(a), Math.cos(a));
-    const clearance = pos.y - groundHeight(pos.x, pos.z);
+    const clearance = pos.y - groundHeight(pos.x, pos.z, pos.y);
     const nearGround = vel.y < 0
       ? THREE.MathUtils.clamp(1 - clearance / (10 + 3 * tune.landingForgive), 0, 1) : 0;
     const flipping = down("KeyQ", "KeyE", "KeyR", "KeyF");
@@ -1705,7 +2084,42 @@ function stepInner(dt: number) {
   const prevX = pos.x, prevZ = pos.z, prevY = pos.y;
   const prevRamp = rampHeightAt(pos.x, pos.z);
   pos.addScaledVector(vel, dt);
-  let gh = groundHeight(pos.x, pos.z);
+  // Guardrails: low rails on the elevated road. Grounded only — jump
+  // them to leave. Soft wall: clamp the lateral offset, kill the
+  // outward velocity, keep the along-road speed so you slide along the
+  // rail instead of bouncing off it. Open where the road meets the
+  // floor (centerY < 5) so entry/exit merge freely.
+  if (wasGrounded && !jumped && !overturned && onRoad && tune.guardrails > 0) {
+    const hit = roadQuery(pos.x, pos.z, prevY, roadHalf() + 2.5);
+    if (hit && hit.centerY > 5) {
+      const limit = roadHalf() - 1.8; // car half-width inside the rail
+      if (Math.abs(hit.lat) > limit) {
+        const sign = Math.sign(hit.lat);
+        pos.x -= hit.sideX * (hit.lat - sign * limit);
+        pos.z -= hit.sideZ * (hit.lat - sign * limit);
+        const vSide = vel.x * hit.sideX + vel.z * hit.sideZ;
+        if (Math.sign(vSide) === sign) {
+          vel.x -= hit.sideX * vSide * 1.08; // kill + slight bounce back
+          vel.z -= hit.sideZ * vSide * 1.08;
+        }
+      }
+    }
+  }
+  // Road pillars / tower column: simple circle push-out while under the
+  // deck, so the concrete is solid from the bowl floor too.
+  for (const pillar of roadPillars) {
+    if (pos.y > pillar.top - 1.5) continue;
+    const dx = pos.x - pillar.x, dz = pos.z - pillar.z;
+    const d = Math.hypot(dx, dz), minD = pillar.r + 1.6;
+    if (d < minD && d > 0.01) {
+      const nx = dx / d, nz = dz / d;
+      pos.x = pillar.x + nx * minD;
+      pos.z = pillar.z + nz * minD;
+      const vIn = vel.x * nx + vel.z * nz;
+      if (vIn < 0) { vel.x -= nx * vIn * 1.15; vel.z -= nz * vIn * 1.15; }
+    }
+  }
+  let gh = groundHeight(pos.x, pos.z, pos.y);
   // Meeting the pond surface from the air: fast + shallow = skip bounce
   // (keep most speed, hop again); slow or steep = crash in and sink.
   // Bounce leaves pos.y above the floor with vel.y > 0, so the landing
@@ -1730,7 +2144,7 @@ function stepInner(dt: number) {
   if (wasGrounded && !jumped && rampHeightAt(pos.x, pos.z) - prevRamp > 1.2) {
     pos.x = prevX; pos.z = prevZ;
     vel.x *= 0.3; vel.z *= 0.3;
-    gh = groundHeight(pos.x, pos.z);
+    gh = groundHeight(pos.x, pos.z, pos.y);
   }
   // Depenetration / step limit: if the ground rose far more this substep
   // than your own vertical velocity explains, you drove into a cliff
@@ -1741,15 +2155,15 @@ function stepInner(dt: number) {
   // in it or teleporting up it. Riding a real slope never triggers
   // this: tangent velocity means the rise matches vel.y.
   if (wasGrounded && !jumped && gh - pos.y > 0.6 + Math.max(0, vel.y) * dt) {
-    const n = groundNormal(pos.x, pos.z);
+    const n = groundNormal(pos.x, pos.z, pos.y);
     const gradMag = Math.hypot(n.x, n.z) / Math.max(n.y, 0.05);
     const push = Math.min(2, (gh - pos.y - 0.6) / Math.max(gradMag, 1));
     const gl = Math.hypot(n.x, n.z) || 1;
     pos.x += (n.x / gl) * push; // normal's horizontal part points downhill
     pos.z += (n.z / gl) * push;
     if (vel.dot(n) < 0) vel.addScaledVector(n, -vel.dot(n));
-    gh = groundHeight(pos.x, pos.z);
-    if (gh > pos.y + 0.6) { pos.x = prevX; pos.z = prevZ; pos.y = Math.max(prevY, groundHeight(pos.x, pos.z)); gh = groundHeight(pos.x, pos.z); }
+    gh = groundHeight(pos.x, pos.z, pos.y);
+    if (gh > pos.y + 0.6) { pos.x = prevX; pos.z = prevZ; pos.y = Math.max(prevY, groundHeight(pos.x, pos.z, pos.y)); gh = groundHeight(pos.x, pos.z, pos.y); }
   }
   if (wasGrounded && !jumped) {
     if (gh < pos.y - 0.4) {
@@ -1762,7 +2176,7 @@ function stepInner(dt: number) {
       // Bowl lip: slope near-vertical and still moving up fast = launch
       // before the rim flattens your velocity. Slow = you stay on the
       // wall and gravity slides you back down.
-      const n = groundNormal(pos.x, pos.z);
+      const n = groundNormal(pos.x, pos.z, pos.y);
       if (Math.acos(THREE.MathUtils.clamp(n.y, -1, 1)) > 1.25 && vel.y > 5) {
         // Vert lip, faked like a skate bowl: the lip throws you up, not
         // out. Outward velocity dies, you get a nudge back into the bowl,
@@ -1782,13 +2196,13 @@ function stepInner(dt: number) {
     // Deep penetration (fell fast onto a steep face): push out downhill
     // before snapping, so the car ends up on the surface, not in it.
     if (gh - pos.y > 1.5) {
-      const n0 = groundNormal(pos.x, pos.z);
+      const n0 = groundNormal(pos.x, pos.z, pos.y);
       const gl = Math.hypot(n0.x, n0.z);
       if (gl > 0.01) {
         const push = Math.min(3, (gh - pos.y) * 0.6);
         pos.x += (n0.x / gl) * push;
         pos.z += (n0.z / gl) * push;
-        gh = groundHeight(pos.x, pos.z);
+        gh = groundHeight(pos.x, pos.z, pos.y);
       }
     }
     if (airTime > 0.15) {
@@ -1806,7 +2220,7 @@ function stepInner(dt: number) {
       // ~344° off upright — every negative rotation landed "flipped").
       const norm = (a: number) => ((a + Math.PI) % (Math.PI * 2) + Math.PI * 2) % (Math.PI * 2) - Math.PI;
       const off = (a: number) => Math.abs(norm(a));
-      const steep = slopeAngle(groundNormal(pos.x, pos.z)) > SLOPE_DRIVE;
+      const steep = slopeAngle(groundNormal(pos.x, pos.z, pos.y)) > SLOPE_DRIVE;
       // Landing forgiveness, part 2: the wheels-down window widens
       // with the slider (default 1: pitch ~80° off still counts, so a
       // nose/tail landing tips onto the wheels instead of overturning;
@@ -1838,12 +2252,15 @@ function stepInner(dt: number) {
     pos.y = gh;
     // Kill the into-ground part of velocity, keep the along-slope part —
     // landing on the wall turns into sliding/riding down it.
-    const n = groundNormal(pos.x, pos.z);
+    const n = groundNormal(pos.x, pos.z, pos.y);
     if (vel.dot(n) < 0) vel.addScaledVector(n, -vel.dot(n));
     grounded = true;
   } else {
     grounded = false;
   }
+  const surfNow = surfaceAt(pos.x, pos.z, pos.y);
+  onRoad = grounded && surfNow.road;
+  if (surfNow.road) { roadS = surfNow.s; roadLat = surfNow.lat; }
   if (down("KeyT")) reset();
 }
 
@@ -1885,9 +2302,10 @@ const _upAxis = new THREE.Vector3(0, 1, 0);
 (window as unknown as { __state: () => unknown }).__state = () => ({
   x: pos.x, y: pos.y, z: pos.z, vx: vel.x, vy: vel.y, vz: vel.z,
   yaw, pitch, roll, grounded, overturned,
-  r: Math.hypot(pos.x, pos.z), gh: groundHeight(pos.x, pos.z),
+  r: Math.hypot(pos.x, pos.z), gh: groundHeight(pos.x, pos.z, pos.y),
   sinkAmt, skipping, inPond: inPond(pos.x, pos.z),
   pond: { ...pond },
+  onRoad, roadS, roadLat, roadLength, roadTopY,
 });
 (window as unknown as { __teleport: (x: number, z: number, y: number) => void }).__teleport =
   (x, z, y) => { pos.set(x, groundHeight(x, z), z); vel.set(0, 0, 0); yaw = y; yawVel = 0; pitch = roll = 0; overturned = false; slideLatch = false; grounded = true; };
@@ -1897,6 +2315,23 @@ const _upAxis = new THREE.Vector3(0, 1, 0);
     moved: Math.hypot(pr.mesh.position.x - pr.home.x, pr.mesh.position.z - pr.home.z) }));
 (window as unknown as { __launch: (vx: number, vz: number, vy?: number) => void }).__launch =
   (vx, vz, vy = 0) => { vel.set(vx, vy, vz); if (vy > 0) { grounded = false; airTime = 0; } };
+(window as unknown as { __road: () => unknown }).__road = () => ({
+  length: roadLength, topY: roadTopY, samples: roadSamples.length,
+  points: roadSamples.map((r) => [r.x, r.y, r.z, r.s]),
+});
+// Place the car on the road at arc length s, facing along it, at speed.
+(window as unknown as { __teleportRoad: (s: number, speed?: number) => void }).__teleportRoad =
+  (s, speed = 0) => {
+    const sm = roadSamples.reduce((best, r) =>
+      Math.abs(r.s - s) < Math.abs(best.s - s) ? r : best, roadSamples[0]);
+    pos.set(sm.x, sm.y + 0.05, sm.z);
+    yaw = Math.atan2(sm.tx, sm.tz);
+    vel.set(sm.tx * speed, sm.ty * speed, sm.tz * speed);
+    yawVel = pitchVel = rollVel = 0;
+    pitch = roll = 0;
+    overturned = false; slideLatch = false; grounded = true;
+    onRoad = true; roadS = sm.s; roadLat = 0;
+  };
 (window as unknown as { __view: () => string }).__view = () => graphics.view;
 (window as unknown as { __camPitch: () => number }).__camPitch = () => {
   const d = camera.getWorldDirection(new THREE.Vector3());
@@ -2005,7 +2440,7 @@ function frame() {
     camPos.x = pos.x + (dx / horiz) * banded;
     camPos.z = pos.z + (dz / horiz) * banded;
   }
-  camPos.y = Math.max(camPos.y, groundHeight(camPos.x, camPos.z) + 1.1); // never under the bowl
+  camPos.y = Math.max(camPos.y, groundHeight(camPos.x, camPos.z, pos.y) + 1.1); // never under the bowl
   camera.position.copy(camPos);
   // Aim at the car itself, not the ground ahead of it. Velocity
   // lookahead only nudges the
@@ -2089,10 +2524,10 @@ function frame() {
   // DOM writes only when the text actually changes — writing textContent
   // every frame forces style/layout work for nothing.
   const sliding = grounded && !overturned && (slideLatch ||
-    slopeAuthority(slopeAngle(groundNormal(pos.x, pos.z))) < 0.5);
+    slopeAuthority(slopeAngle(groundNormal(pos.x, pos.z, pos.y))) < 0.5);
   const waterText = skipping && inPond(pos.x, pos.z) ? " · skipping!"
     : sinkAmt > 0.4 ? " · sunk — too slow to skip, crawl out or T" : "";
-  const statsText = `${fps} fps · ${graphics.view} cam (C) · drift ${Math.round(THREE.MathUtils.radToDeg(driftAngle))}°${grounded ? "" : " · air"}${waterText}${sliding ? " · sliding — too steep to drive" : ""}${overturned ? " · overturned — R to flip" : ""}`;
+  const statsText = `${fps} fps · ${graphics.view} cam (C) · drift ${Math.round(THREE.MathUtils.radToDeg(driftAngle))}°${grounded ? "" : " · air"}${onRoad ? " · road" : ""}${waterText}${sliding ? " · sliding — too steep to drive" : ""}${overturned ? " · overturned — R to flip" : ""}`;
   if (statsText !== lastStats) { lastStats = statsText; stats.textContent = statsText; }
   const speedShown = Math.round(speed * (graphics.unit === "mph" ? 2.23694 : 3.6));
   if (speedShown !== lastSpeed) { lastSpeed = speedShown; speedEl.textContent = String(speedShown); }

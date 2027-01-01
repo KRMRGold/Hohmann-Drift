@@ -244,14 +244,18 @@ const SKY_SLIDERS: SliderDef[] = [
 // scaled display for a barely-visible softness. Slider in Graphics.
 type CamView = "chase" | "hood" | "cockpit" | "bumper";
 type Graphics = { renderScale: number; shadows: boolean; unit: "kmh" | "mph"; view: CamView };
-const GRAPHICS_KEY = "hohmanndrift-graphics-v1";
-const graphics: Graphics = { renderScale: Math.min(devicePixelRatio, 1.5), shadows: true, unit: "kmh", view: "chase" };
+// v2: speed defaults to mph now. A v1 record migrates render scale /
+// shadows / camera view, but not its unit — otherwise the old km/h
+// default would stick forever. Toggles persist in v2 and are respected.
+const GRAPHICS_KEY = "hohmanndrift-graphics-v2";
+const graphics: Graphics = { renderScale: Math.min(devicePixelRatio, 1.5), shadows: true, unit: "mph", view: "chase" };
 try {
-  const saved = JSON.parse(localStorage.getItem(GRAPHICS_KEY) ?? "{}") as Partial<Graphics>;
+  const rawV2 = localStorage.getItem(GRAPHICS_KEY);
+  const saved = JSON.parse(rawV2 ?? localStorage.getItem("hohmanndrift-graphics-v1") ?? "{}") as Partial<Graphics>;
   if (typeof saved.renderScale === "number" && saved.renderScale >= 0.5 && saved.renderScale <= 2)
     graphics.renderScale = saved.renderScale;
   if (typeof saved.shadows === "boolean") graphics.shadows = saved.shadows;
-  if (saved.unit === "mph" || saved.unit === "kmh") graphics.unit = saved.unit;
+  if (rawV2 && (saved.unit === "mph" || saved.unit === "kmh")) graphics.unit = saved.unit;
   if (saved.view === "chase" || saved.view === "hood" || saved.view === "cockpit" || saved.view === "bumper")
     graphics.view = saved.view;
 } catch { /* defaults */ }

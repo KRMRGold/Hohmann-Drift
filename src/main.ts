@@ -77,6 +77,8 @@ const DEFAULT_CURVES: Record<CurveKey, Pt[]> = Object.fromEntries(
   Object.keys(CURVE_X).map((k) => [k, flatCurve()]),
 ) as Record<CurveKey, Pt[]>;
 DEFAULT_CURVES.airSpin = [[0, 1], [0.9011017320409879, 0.31], [1, 1]];
+// Alex's jump curve: gravity eases off late in a held jump (hang time).
+DEFAULT_CURVES.jump = [[0, 1], [0.849, 0.91], [0.936, 0.81], [1, 1]];
 // --- your default --------------------------------------------------------
 // "Make default" snapshots every slider + curve into localStorage. That
 // snapshot is what ↺ per-slider and "Reset all to default" go back to, and
@@ -94,7 +96,9 @@ type SavedDefault = { tuning: Tuning; curves: Record<CurveKey, Pt[]> };
 // v9: body width 3.55 / road width 35 handback supersedes it.
 // v10: steer 2.05 / driftTurn 3.5 / sun 182/25 / road width 48 (maxed,
 // range raised to 64) handback supersedes it.
-const DEFAULT_KEY = "hohmanndrift-default-v10";
+// v11: Alex's jump curve (gravity eases late in a held jump) supersedes
+// the flat jump curve in the old save. Setups untouched.
+const DEFAULT_KEY = "hohmanndrift-default-v11";
 const cloneCurves = (src: Record<CurveKey, Pt[]>): Record<CurveKey, Pt[]> =>
   Object.fromEntries(
     (Object.keys(CURVE_X) as CurveKey[]).map((k) => [k, src[k].map((p) => [...p] as Pt)]),
@@ -281,7 +285,7 @@ function toggleUnit() {
 const CAM_VIEWS: CamView[] = ["chase", "hood", "cockpit", "bumper"];
 function cycleView() {
   if (garage) { // C in the garage cycles the observer presets instead
-    const order: GarageCamPreset[] = ["three-quarter", "side", "front"];
+    const order: GarageCamPreset[] = ["three-quarter", "side", "front", "back"];
     setGarageCam(order[(order.indexOf(garageCamPreset) + 1) % order.length]);
     return;
   }
@@ -322,7 +326,7 @@ let garageSaved: {
 // Detached observer camera (Alex, 2027-01-01): the garage cam is NOT
 // attached to the car — it watches the car on the treadmill from a
 // fixed orbit, dyno-cell style, so drift/flip angles read directly.
-// Drag to orbit, wheel to zoom, presets side / front / three-quarter
+// Drag to orbit, wheel to zoom, presets 3/4 / side / front / back
 // (panel buttons or C). And a TV wall behind the pad shows the same
 // car driving the real arena: the treadmill is the controller, the
 // screen is the weird-VR feed. The arena ("ghost") car is the SAME
@@ -335,16 +339,20 @@ let garageSaved: {
 // used to integrate end-of-frame velocity once per frame, the TV
 // camera lagged yaw behind a slow lerp, and the feed rendered at
 // half rate, so drift angle/speed/heading all read differently.)
-type GarageCamPreset = "three-quarter" | "side" | "front";
+type GarageCamPreset = "three-quarter" | "side" | "front" | "back";
 let garageCamPreset: GarageCamPreset = "three-quarter";
 let garageCamAz = 0.55, garageCamEl = 0.33, garageCamDist = 43;
 const GARAGE_CAM_PRESETS: Record<GarageCamPreset, [number, number, number]> = {
   // [azimuth, elevation, distance] — azimuth 0 = south of pad (car nose
   // points at you), pi/2 = east side profile. TV wall is north (-z), so
-  // all three presets keep car + screen in frame.
+  // 3/4 / side / front keep car + screen in frame. Back (pi) is behind
+  // the car looking forward over the tail, still detached/fixed — the
+  // TV is behind that camera, so this one is for reading drift/spin
+  // from the driver's side of the pad (Alex, 2027-01-01).
   "three-quarter": [0.55, 0.33, 43],
   "side": [Math.PI / 2, 0.2, 42],
   "front": [0, 0.16, 40],
+  "back": [Math.PI, 0.24, 36],
 };
 function setGarageCam(preset: GarageCamPreset) {
   garageCamPreset = preset;
@@ -1296,7 +1304,7 @@ let garageTvBtn: HTMLButtonElement;
   camLab.textContent = "Camera:";
   camRow.appendChild(camLab);
   const cams: [GarageCamPreset, string][] = [
-    ["three-quarter", "3/4"], ["side", "Side"], ["front", "Front"],
+    ["three-quarter", "3/4"], ["side", "Side"], ["front", "Front"], ["back", "Back"],
   ];
   for (const [id, label] of cams) {
     const b = document.createElement("button");
@@ -1439,17 +1447,31 @@ function toggleGarage() {
 // frame at 512x288 — half rate made the feed judder a frame behind
 // the treadmill car. Sun/shadow stay where the main view put them, so
 // the feed may lack shadows far from the pad; fine for a TV.
+let tvCamY = 7; // exposed for headless sync checks
 function renderTvFeed() {
   // Camera locked exactly behind the ghost's nose, no yaw lag: a
   // lagging chase cam made the field car read at a different drift
   // angle than the treadmill car even when the state was identical.
   tvCamYaw = ghostYaw;
+  // Vertically the camera anchors to the ghost's GROUND, not the car:
+  // it follows the ground fully (spiral climb, ramps) but only part of
+  // the jump height. Riding ghostPos.y 1:1 meant the camera rose with
+  // the jump and the car never moved in frame — state was synced, but
+  // on the TV it read as "doesn't jump" (Alex, 2027-01-01). Partial
+  // follow keeps the timing exact while the car visibly leaves the
+  // ground and lands back in frame.
+  const airH = Math.max(0, ghostPos.y - ghostGroundY);
+  tvCamY = ghostGroundY + 7 + airH * 0.3;
   tvCamera.position.set(
     ghostPos.x - Math.sin(tvCamYaw) * 17,
-    ghostPos.y + 7,
+    tvCamY,
     ghostPos.z - Math.cos(tvCamYaw) * 17);
+  // Never under the bowl/road behind the ghost (spiral climb).
+  tvCamera.position.y = Math.max(tvCamera.position.y,
+    groundHeight(tvCamera.position.x, tvCamera.position.z, ghostGroundY, true) + 1.1);
+  tvCamY = tvCamera.position.y;
   tvCamera.up.set(0, 1, 0);
-  tvCamera.lookAt(ghostPos.x, ghostPos.y + 1.6, ghostPos.z);
+  tvCamera.lookAt(ghostPos.x, ghostGroundY + 1.6 + airH * 0.6, ghostPos.z);
   const arenaWas = arenaGroup?.visible ?? false;
   if (arenaGroup) arenaGroup.visible = true;
   for (const pr of props) pr.mesh.visible = true;
@@ -2834,7 +2856,8 @@ const _upAxis = new THREE.Vector3(0, 1, 0);
   garageCamPreset, garageCamAz, garageCamEl, garageCamDist, tv: graphics.tv,
   ghost: { x: ghostPos.x, y: ghostPos.y, z: ghostPos.z,
     vx: ghostVel.x, vy: ghostVel.y, vz: ghostVel.z,
-    yaw: ghostYaw, pitch: ghostPitch, roll: ghostRoll, tvCamYaw,
+    yaw: ghostYaw, pitch: ghostPitch, roll: ghostRoll, tvCamYaw, tvCamY,
+    groundY: ghostGroundY, airH: Math.max(0, ghostPos.y - ghostGroundY),
     speed: Math.hypot(ghostVel.x, ghostVel.z),
     driftDeg: (() => { const s = Math.hypot(ghostVel.x, ghostVel.z);
       return s > 3 ? THREE.MathUtils.radToDeg(Math.acos(THREE.MathUtils.clamp(

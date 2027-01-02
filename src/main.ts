@@ -39,7 +39,7 @@ const DEFAULTS: Tuning = {
   steer: 2.05, driftTurn: 3.5, spin: 3.2,
   // Angle-control drift: once sideways A/D sets the angle, throttle
   // sustains it. Both 1 = the model as designed; angle control 0 = old.
-  driftAngleControl: 1, driftSustain: 1, jump: 16,
+  driftAngleControl: 1.25, driftSustain: 0.8, jump: 16,
   airSpin: 8.5, airTurn: 1, airLevel: 3, landingForgive: 2, weight: 4, camDist: 8.5, camHeight: 4.2, fovKick: 0,
   ...CAM,
   nose: 2.6, bodyLength: 4.95, bodyWidth: 3.55, bodyHeight: 2,
@@ -49,13 +49,13 @@ const DEFAULTS: Tuning = {
   // Alex maxed arena/wall/ramp again 2027-01-01 at 480/70/20, gentler
   // steepness 0.65, plus engine 73 / top speed 120 (maxed) / grip 2.5 /
   // drift grip 0.2 — defaults now, ranges + internal caps raised past.
-  arenaSize: 480, transition: 62, vert: 8, rampHeight: 20,
+  arenaSize: 680, transition: 78, vert: 22, rampHeight: 20,
   // Water skip threshold (units/s, ~108 km/h), tire smoke, wind lines.
-  waterSkip: 30, smoke: 1.3, windLines: 1.2,
+  waterSkip: 60, smoke: 1.6, windLines: 1.4,
   // Movable sun, game-engine style: compass direction + height in the sky.
   sunAzimuth: 182, sunElevation: 25,
   // Spline road: width, auto-banking amount into turns, low guardrails.
-  roadWidth: 48, roadBank: 0.6, guardrails: 1,
+  roadWidth: 51.5, roadBank: 0.6, guardrails: 1,
 };
 const tune: Tuning = { ...DEFAULTS };
 
@@ -175,7 +175,10 @@ type SavedDefault = { tuning: Tuning; curves: Record<CurveKey, Pt[]> };
 // the flat jump curve in the old save. Setups untouched.
 // v12: Alex maxed top speed at 180 in The Bean — default now, range
 // raised past it to 260. Setups untouched.
-const DEFAULT_KEY = "hohmanndrift-default-v12";
+// v13: drift angle 1.25 / sustain 0.8, arena 680 (maxed, range to 920),
+// transition 78 / vert 22, water skip 60 (maxed, range to 95), smoke
+// 1.6 / wind 1.4, road width 51.5 handback supersedes it.
+const DEFAULT_KEY = "hohmanndrift-default-v13";
 const cloneCurves = (src: Record<CurveKey, Pt[]>): Record<CurveKey, Pt[]> =>
   Object.fromEntries(
     (Object.keys(CURVE_X) as CurveKey[]).map((k) => [k, src[k].map((p) => [...p] as Pt)]),
@@ -296,11 +299,11 @@ const SLIDERS: SliderDef[] = [
   ["windLines", "Wind lines at speed", 0, 3, 0.1, "Speed lines rushing past. 0 = off."],
 ];
 const ARENA_SLIDERS: SliderDef[] = [
-  ["arenaSize", "Arena size (flat radius)", 60, 680, 5, "Radius of the flat bowl floor."],
+  ["arenaSize", "Arena size (flat radius)", 60, 920, 5, "Radius of the flat bowl floor."],
   ["transition", "Quarter-pipe transition (arc radius)", 25, 140, 1, "Radius of the curved wall arc. Bigger = mellower, longer climb. Total wall height = transition + vert."],
-  ["vert", "Quarter-pipe vert (straight section)", 0, 30, 0.5, "Straight vertical section above the arc, under the coping. More vert = launches straighter up."],
+  ["vert", "Quarter-pipe vert (straight section)", 0, 45, 0.5, "Straight vertical section above the arc, under the coping. More vert = launches straighter up."],
   ["rampHeight", "Ramp height", 1, 30, 0.2, "How tall the ramps are."],
-  ["waterSkip", "Water skip speed", 12, 60, 1, "Speed needed to skip across the pond. Slower = you sink."],
+  ["waterSkip", "Water skip speed", 12, 95, 1, "Speed needed to skip across the pond. Slower = you sink."],
 ];
 const CAMERA_SLIDERS: SliderDef[] = [
   ["camDist", "Camera distance (chase)", 4, 20, 0.5, "How far behind the car the chase camera sits. Lower = car bigger on screen."],
@@ -316,7 +319,7 @@ const CAMERA_SLIDERS: SliderDef[] = [
   ["camPitch", "Camera pitch (degrees down)", 0, 40, 0.5, "How far down the camera tilts."],
 ];
 const ROAD_SLIDERS: SliderDef[] = [
-  ["roadWidth", "Road width", 9, 64, 0.5, "How wide the spiral tower road is."],
+  ["roadWidth", "Road width", 9, 80, 0.5, "How wide the spiral tower road is."],
   ["roadBank", "Road banking into turns", 0, 2, 0.05, "How much the road tilts into its turns, Speed Racer style. 0 = flat."],
   ["guardrails", "Guardrails (0 = off)", 0, 1, 1, "Low rails on the elevated road. Jump them if you want off."],
 ];
@@ -599,7 +602,7 @@ const RAMPS: RampDef[] = [
   { x: -78, z: 68, dx: -1, dz: 0, length: 20, width: 15, scale: 1.4 },
   { x: 88, z: -96, dx: 0, dz: -1, length: 18, width: 13, scale: 1.2 },
 ];
-const arenaScale = () => THREE.MathUtils.clamp(tune.arenaSize / 240, 0.45, 2.9);
+const arenaScale = () => THREE.MathUtils.clamp(tune.arenaSize / 240, 0.45, 3.9);
 const rampLength = (r: RampDef) =>
   r.length * arenaScale() * THREE.MathUtils.clamp(tune.rampHeight / 3.2, 1, 3.4);
 function rampHeightAt(x: number, z: number, ignoreGarage = false): number {
@@ -681,8 +684,13 @@ function roadControlPoints(): THREE.Vector3[] {
 
 function buildRoadSamples() {
   const curve = new THREE.CatmullRomCurve3(roadControlPoints(), false, "centripetal");
+  // Arc-length mapping defaults to 200 divisions — over a ~3000-unit
+  // road that made getPointAt spacing lurch sample to sample, which
+  // read as spline jitter in the mesh and the collision height.
+  // Fine divisions + 1-unit samples keep spacing even.
+  curve.arcLengthDivisions = 6000;
   roadLength = curve.getLength();
-  const count = Math.max(64, Math.ceil(roadLength / 2));
+  const count = Math.max(64, Math.ceil(roadLength / 1));
   const raw: { p: THREE.Vector3; t: THREE.Vector3; bank: number }[] = [];
   for (let i = 0; i <= count; i++) {
     const u = i / count;
@@ -693,23 +701,29 @@ function buildRoadSamples() {
   // smoothed over ~18 units so banking eases in/out of turns instead of
   // snapping, and faded flat at both ends where the road meets the floor.
   const ds = roadLength / count;
+  // Curvature over a ±7-unit baseline: tangent wiggle between control
+  // points otherwise feeds straight into banking as roll jitter.
+  const kb = Math.max(1, Math.round(7 / ds));
   for (let i = 0; i <= count; i++) {
-    const a = raw[Math.max(0, i - 1)].t, b = raw[Math.min(count, i + 1)].t;
+    const a = raw[Math.max(0, i - kb)].t, b = raw[Math.min(count, i + kb)].t;
     const t = raw[i].t;
     // Right side of travel (screen right when facing the tangent).
     let sx = -t.z, sz = t.x; // right of travel = tangent x up
     const sl = Math.hypot(sx, sz) || 1; sx /= sl; sz /= sl;
-    const kappa = ((b.x - a.x) * sx + (b.z - a.z) * sz) / (2 * ds);
+    const kappa = ((b.x - a.x) * sx + (b.z - a.z) * sz) / (2 * kb * ds);
     raw[i].bank = THREE.MathUtils.clamp(Math.atan(kappa * 26), -0.45, 0.45)
       * tune.roadBank;
   }
+  // Triangular-weighted smoothing over ~±14 units, 3 passes: banking
+  // eases over a car-length-plus instead of stepping sample to sample.
+  const bw = Math.max(2, Math.round(14 / ds));
   for (let pass = 0; pass < 3; pass++) {
     const prev = raw.map((r) => r.bank);
     for (let i = 0; i <= count; i++) {
       let sum = 0, n = 0;
-      for (let j = -4; j <= 4; j++) {
+      for (let j = -bw; j <= bw; j++) {
         const k = i + j;
-        if (k >= 0 && k <= count) { sum += prev[k]; n++; }
+        if (k >= 0 && k <= count) { const w = bw + 1 - Math.abs(j); sum += prev[k] * w; n += w; }
       }
       raw[i].bank = sum / n;
     }
@@ -962,10 +976,13 @@ function buildRoadMesh(group: THREE.Group) {
   const half = roadHalf();
   const samples = roadSamples;
   // Deck ribbon.
-  const dp: number[] = [], duv: number[] = [], di: number[] = [];
+  const dp: number[] = [], duv: number[] = [], di: number[] = [], dn: number[] = [];
   for (const sm of samples) {
     dp.push(sm.x - sm.sx * half, sm.y - sm.sy * half, sm.z - sm.sz * half,
             sm.x + sm.sx * half, sm.y + sm.sy * half, sm.z + sm.sz * half);
+    // Sample banked normal at both edges: computeVertexNormals faceted
+    // the deck segment to segment, which shimmered as you drove it.
+    dn.push(sm.nx, sm.ny, sm.nz, sm.nx, sm.ny, sm.nz);
     duv.push(0, sm.s / 14, 1, sm.s / 14);
   }
   for (let i = 0; i < samples.length - 1; i++) {
@@ -975,8 +992,8 @@ function buildRoadMesh(group: THREE.Group) {
   const deckGeo = new THREE.BufferGeometry();
   deckGeo.setAttribute("position", new THREE.Float32BufferAttribute(dp, 3));
   deckGeo.setAttribute("uv", new THREE.Float32BufferAttribute(duv, 2));
+  deckGeo.setAttribute("normal", new THREE.Float32BufferAttribute(dn, 3));
   deckGeo.setIndex(di);
-  deckGeo.computeVertexNormals();
   const deck = new THREE.Mesh(deckGeo,
     new THREE.MeshLambertMaterial({ map: roadTexture(), side: THREE.DoubleSide }));
   deck.castShadow = deck.receiveShadow = true;
@@ -1031,7 +1048,7 @@ function buildRoadMesh(group: THREE.Group) {
   // column. They have simple circle collision (below) so driving under
   // the tower doesn't ghost through concrete.
   const concrete = new THREE.MeshLambertMaterial({ color: 0xb8bcc4 });
-  for (let i = 8; i < samples.length - 4; i += 16) {
+  for (let i = 16; i < samples.length - 8; i += 32) {
     const sm = samples[i];
     if (sm.y < 9) continue;
     // No pillar where another road level runs underneath — a pillar for
@@ -1048,7 +1065,7 @@ function buildRoadMesh(group: THREE.Group) {
   // Spokes from the tower column out to the spiral deck, quarter-turn
   // spacing, tucked under the deck so they clear the loop below.
   const as0 = arenaScale();
-  for (let i = 0; i < samples.length; i += 27) {
+  for (let i = 0; i < samples.length; i += 54) {
     const sm = samples[i];
     const dx = sm.x + 105 * as0, dz = sm.z + 85 * as0;
     const distC = Math.hypot(dx, dz);
@@ -1176,7 +1193,7 @@ function buildArena() {
   // Spline road: spiral tower + elevated tight turns (west/north side).
   buildRoadMesh(arenaGroup);
   // Pond: deep disc under a translucent surface + a pale rim ring.
-  pond.r = THREE.MathUtils.clamp(R * 0.15, 16, 105);
+  pond.r = THREE.MathUtils.clamp(R * 0.15, 16, 145);
   pond.x = R * 0.36; pond.z = R * 0.38; // east side: south approach is clear of ramps
   const deep = new THREE.Mesh(new THREE.CircleGeometry(pond.r, 48),
     new THREE.MeshLambertMaterial({ color: 0x123a6e }));

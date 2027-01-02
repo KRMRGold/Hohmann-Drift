@@ -1,7 +1,9 @@
 import * as THREE from "three";
 import "./style.css";
 
-// hohmanndrift v0.13.1 — movement prototype + garage test mode (G).
+// hohmanndrift v0.14.0 — movement prototype + garage test mode (G):
+// detached observer camera watching the treadmill, TV wall showing the
+// same car driving the real arena (weird-VR rig).
 // The whole point: drift into a turn and keep going, into a spin, out the
 // other side still moving. Velocity, facing, grip and rotation are separate
 // dials on purpose — real tire physics fights that move, so we fake it.
@@ -243,12 +245,12 @@ const SKY_SLIDERS: SliderDef[] = [
 // at 1.5 by default instead of 2, which is 44% fewer pixels on a retina /
 // scaled display for a barely-visible softness. Slider in Graphics.
 type CamView = "chase" | "hood" | "cockpit" | "bumper";
-type Graphics = { renderScale: number; shadows: boolean; unit: "kmh" | "mph"; view: CamView };
+type Graphics = { renderScale: number; shadows: boolean; unit: "kmh" | "mph"; view: CamView; tv: boolean };
 // v2: speed defaults to mph now. A v1 record migrates render scale /
 // shadows / camera view, but not its unit — otherwise the old km/h
 // default would stick forever. Toggles persist in v2 and are respected.
 const GRAPHICS_KEY = "hohmanndrift-graphics-v2";
-const graphics: Graphics = { renderScale: Math.min(devicePixelRatio, 1.5), shadows: true, unit: "mph", view: "chase" };
+const graphics: Graphics = { renderScale: Math.min(devicePixelRatio, 1.5), shadows: true, unit: "mph", view: "chase", tv: true };
 try {
   const rawV2 = localStorage.getItem(GRAPHICS_KEY);
   const saved = JSON.parse(rawV2 ?? localStorage.getItem("hohmanndrift-graphics-v1") ?? "{}") as Partial<Graphics>;
@@ -258,6 +260,7 @@ try {
   if (rawV2 && (saved.unit === "mph" || saved.unit === "kmh")) graphics.unit = saved.unit;
   if (saved.view === "chase" || saved.view === "hood" || saved.view === "cockpit" || saved.view === "bumper")
     graphics.view = saved.view;
+  if (typeof saved.tv === "boolean") graphics.tv = saved.tv;
 } catch { /* defaults */ }
 const persistGraphics = () => {
   try { localStorage.setItem(GRAPHICS_KEY, JSON.stringify(graphics)); } catch { /* session only */ }
@@ -277,6 +280,11 @@ function toggleUnit() {
 // Persisted with the machine prefs so the game reopens where you left it.
 const CAM_VIEWS: CamView[] = ["chase", "hood", "cockpit", "bumper"];
 function cycleView() {
+  if (garage) { // C in the garage cycles the observer presets instead
+    const order: GarageCamPreset[] = ["three-quarter", "side", "front"];
+    setGarageCam(order[(order.indexOf(garageCamPreset) + 1) % order.length]);
+    return;
+  }
   graphics.view = CAM_VIEWS[(CAM_VIEWS.indexOf(graphics.view) + 1) % CAM_VIEWS.length];
   persistGraphics();
 }
@@ -311,6 +319,33 @@ let garageSaved: {
   x: number; y: number; z: number; vx: number; vy: number; vz: number;
   yaw: number; pitch: number; roll: number; overturned: boolean;
 } | null = null;
+// Detached observer camera (Alex, 2027-01-01): the garage cam is NOT
+// attached to the car — it watches the car on the treadmill from a
+// fixed orbit, dyno-cell style, so drift/flip angles read directly.
+// Drag to orbit, wheel to zoom, presets side / front / three-quarter
+// (panel buttons or C). And a TV wall behind the pad shows the same
+// car driving the real arena: the treadmill is the controller, the
+// screen is the weird-VR feed. The arena ("ghost") car integrates the
+// treadmill velocity from where you entered the garage, same yaw /
+// pitch / roll, ground height from the real bowl/road surface.
+type GarageCamPreset = "three-quarter" | "side" | "front";
+let garageCamPreset: GarageCamPreset = "three-quarter";
+let garageCamAz = 0.55, garageCamEl = 0.33, garageCamDist = 43;
+const GARAGE_CAM_PRESETS: Record<GarageCamPreset, [number, number, number]> = {
+  // [azimuth, elevation, distance] — azimuth 0 = south of pad (car nose
+  // points at you), pi/2 = east side profile. TV wall is north (-z), so
+  // all three presets keep car + screen in frame.
+  "three-quarter": [0.55, 0.33, 43],
+  "side": [Math.PI / 2, 0.2, 42],
+  "front": [0, 0.16, 40],
+};
+function setGarageCam(preset: GarageCamPreset) {
+  garageCamPreset = preset;
+  [garageCamAz, garageCamEl, garageCamDist] = GARAGE_CAM_PRESETS[preset];
+  renderGaragePanel();
+}
+const ghostPos = new THREE.Vector3(0, 0, -12); // arena car on the TV
+let tvCamYaw = 0, tvFrame = 0;
 
 const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: "high-performance" });
 renderer.setPixelRatio(graphics.renderScale);
@@ -661,8 +696,8 @@ const _surf: Surface = { h: 0, nx: 0, ny: 1, nz: 0, road: false, lat: 0, s: 0 };
 // The surface under (x,z) for something at height refY: road level if
 // one is there, else the bowl/ramp heightfield. Shared result object —
 // read immediately, like groundNormal's.
-function surfaceAt(x: number, z: number, refY: number): Surface {
-  if (garage) { // flat pad, no bowl/road/ramps under the treadmill
+function surfaceAt(x: number, z: number, refY: number, ignoreGarage = false): Surface {
+  if (garage && !ignoreGarage) { // flat pad, no bowl/road/ramps under the treadmill
     _surf.h = 0; _surf.nx = 0; _surf.ny = 1; _surf.nz = 0;
     _surf.road = false; _surf.lat = 0; _surf.s = 0;
     return _surf;
@@ -686,8 +721,8 @@ function surfaceAt(x: number, z: number, refY: number): Surface {
 }
 // refY defaults to -Infinity = heightfield only (no road), so callers
 // that don't know a height can't accidentally snap onto the tower.
-function groundHeight(x: number, z: number, refY = -Infinity): number {
-  return surfaceAt(x, z, refY).h;
+function groundHeight(x: number, z: number, refY = -Infinity, ignoreGarage = false): number {
+  return surfaceAt(x, z, refY, ignoreGarage).h;
 }
 // Surface normal. On the road it's the banked road normal (finite
 // differences would explode at the road edge); on the heightfield it's
@@ -1085,6 +1120,12 @@ function resetProps() {
 // target guide lines show the drift angle you're aiming for, and a
 // water disc swaps in for the water station. Arena + props hide while
 // the garage is open; sky/sun stay.
+const tvTarget = new THREE.WebGLRenderTarget(512, 288);
+tvTarget.texture.colorSpace = THREE.SRGBColorSpace;
+const tvCamera = new THREE.PerspectiveCamera(58, 16 / 9, 0.1, 2400);
+let tvScreen: THREE.Mesh;
+const tvOffMat = new THREE.MeshBasicMaterial({ color: 0x05070c });
+const tvOnMat = new THREE.MeshBasicMaterial({ map: tvTarget.texture, toneMapped: false });
 const garageGroup = new THREE.Group();
 garageGroup.visible = false;
 scene.add(garageGroup);
@@ -1128,16 +1169,17 @@ let garageGuideMat: THREE.MeshBasicMaterial;
   const pillarMat = new THREE.MeshLambertMaterial({ color: 0x39415e });
   for (let i = 0; i < 8; i++) {
     const a = (i / 8) * Math.PI * 2 + Math.PI / 8;
-    const pil = new THREE.Mesh(new THREE.BoxGeometry(2.2, 17, 2.2), pillarMat);
-    pil.position.set(cx + Math.sin(a) * 36, 8.5, cz + Math.cos(a) * 36);
+    if (Math.cos(a) < -0.7) continue; // north side stays open for the TV wall
+    const pil = new THREE.Mesh(new THREE.BoxGeometry(2.2, 9, 2.2), pillarMat);
+    pil.position.set(cx + Math.sin(a) * 38, 4.5, cz + Math.cos(a) * 38);
     pil.rotation.y = a;
     pil.castShadow = pil.receiveShadow = true;
     garageGroup.add(pil);
   }
-  const lightRing = new THREE.Mesh(new THREE.TorusGeometry(30, 0.35, 8, 72),
+  const lightRing = new THREE.Mesh(new THREE.TorusGeometry(27, 0.22, 8, 72),
     new THREE.MeshBasicMaterial({ color: 0xfff2c0 }));
   lightRing.rotation.x = Math.PI / 2;
-  lightRing.position.set(cx, 16.5, cz);
+  lightRing.position.set(cx, 25, cz);
   garageGroup.add(lightRing);
   // Water station surface.
   garageWater = new THREE.Mesh(new THREE.CircleGeometry(25, 64),
@@ -1161,6 +1203,36 @@ let garageGuideMat: THREE.MeshBasicMaterial;
   };
   garageGuideL = makeGuide();
   garageGuideR = makeGuide();
+  // TV wall north of the pad: a big screen showing the arena feed
+  // (render-to-texture, see renderTvFeed). 512x288 every other frame —
+  // a TV on a wall doesn't need full res or 60fps, and FPS is sacred.
+  const wall = new THREE.Mesh(new THREE.BoxGeometry(56, 32, 1.2),
+    new THREE.MeshLambertMaterial({ color: 0x1a1e2e }));
+  wall.position.set(cx, 13, cz - 44);
+  wall.castShadow = wall.receiveShadow = true;
+  garageGroup.add(wall);
+  const frame = new THREE.Mesh(new THREE.BoxGeometry(48, 27.6, 0.8),
+    new THREE.MeshLambertMaterial({ color: 0x0c0c12 }));
+  frame.position.set(cx, 13.4, cz - 43.2);
+  garageGroup.add(frame);
+  tvScreen = new THREE.Mesh(new THREE.PlaneGeometry(46, 25.875),
+    tvOnMat);
+  tvScreen.position.set(cx, 13.4, cz - 42.75);
+  garageGroup.add(tvScreen);
+  // Little "ARENA FEED" sign under the screen, canvas texture.
+  const signC = document.createElement("canvas");
+  signC.width = 512; signC.height = 48;
+  const sg2 = signC.getContext("2d")!;
+  sg2.fillStyle = "#0c0c12"; sg2.fillRect(0, 0, 512, 48);
+  sg2.fillStyle = "#ffd2c4"; sg2.font = "700 30px system-ui";
+  sg2.textAlign = "center"; sg2.textBaseline = "middle";
+  sg2.fillText("A R E N A   F E E D", 256, 26);
+  const signTex = new THREE.CanvasTexture(signC);
+  signTex.colorSpace = THREE.SRGBColorSpace;
+  const sign = new THREE.Mesh(new THREE.PlaneGeometry(16, 1.5),
+    new THREE.MeshBasicMaterial({ map: signTex, toneMapped: false }));
+  sign.position.set(cx, 28.1, cz - 43.3);
+  garageGroup.add(sign);
 }
 
 // Garage panel: station buttons + live readout, top-left under the HUD.
@@ -1171,6 +1243,8 @@ garagePanel.className = "hidden";
 const garageReadout = document.createElement("div");
 garageReadout.className = "garage-readout";
 const garageStationBtns = new Map<GarageStation, HTMLButtonElement>();
+const garageCamBtns = new Map<GarageCamPreset, HTMLButtonElement>();
+let garageTvBtn: HTMLButtonElement;
 {
   const title = document.createElement("div");
   title.className = "garage-title";
@@ -1203,10 +1277,34 @@ const garageStationBtns = new Map<GarageStation, HTMLButtonElement>();
     targetRow.appendChild(b);
   }
   targetRow.id = "garage-targets";
+  const camRow = document.createElement("div");
+  camRow.className = "garage-btns";
+  const camLab = document.createElement("span");
+  camLab.textContent = "Camera:";
+  camRow.appendChild(camLab);
+  const cams: [GarageCamPreset, string][] = [
+    ["three-quarter", "3/4"], ["side", "Side"], ["front", "Front"],
+  ];
+  for (const [id, label] of cams) {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.textContent = label;
+    b.onclick = () => setGarageCam(id);
+    garageCamBtns.set(id, b);
+    camRow.appendChild(b);
+  }
+  garageTvBtn = document.createElement("button");
+  garageTvBtn.type = "button";
+  garageTvBtn.onclick = () => {
+    graphics.tv = !graphics.tv;
+    persistGraphics();
+    renderGaragePanel();
+  };
+  camRow.appendChild(garageTvBtn);
   const hint = document.createElement("div");
   hint.className = "garage-hint";
-  hint.textContent = "W/S held speed · 1-4 stations · G back to the bowl · sliders still live";
-  garagePanel.append(title, btnRow, targetRow, garageReadout, hint);
+  hint.textContent = "Drag to orbit the camera · wheel zooms · C cycles views · W/S held speed · 1-4 stations · G back to the bowl · sliders still live";
+  garagePanel.append(title, btnRow, targetRow, camRow, garageReadout, hint);
   document.body.appendChild(garagePanel);
 }
 function renderGaragePanel() {
@@ -1219,6 +1317,11 @@ function renderGaragePanel() {
     targets.querySelectorAll("button").forEach((b) =>
       b.classList.toggle("active", Number(b.dataset.deg) === garageTarget));
   }
+  for (const [id, b] of garageCamBtns)
+    b.classList.toggle("active", id === garageCamPreset);
+  garageTvBtn.textContent = graphics.tv ? "TV feed on" : "TV feed off";
+  garageTvBtn.classList.toggle("active", graphics.tv);
+  if (tvScreen) tvScreen.material = graphics.tv ? tvOnMat : tvOffMat;
   garageWater.visible = garage && garageStation === "water";
   const guides = garage && garageStation === "drift";
   garageGuideL.visible = garageGuideR.visible = guides;
@@ -1237,6 +1340,11 @@ function setGarageStation(id: GarageStation) {
   if (id === "spin") garageSpeed = 45;
   if (id === "water") garageSpeed = tune.waterSkip + 8;
   vel.set(0, 0, id === "jump" ? 0 : garageSpeed);
+  // Arena car on the TV starts where you entered the garage (or spawn),
+  // facing the treadmill car's way. Station reset (T) restarts it too.
+  if (garageSaved) ghostPos.set(garageSaved.x, garageSaved.y, garageSaved.z);
+  else ghostPos.set(GARAGE_CENTER.x, 0, GARAGE_CENTER.z);
+  tvCamYaw = yaw;
   camDistState = -1; // reframe chase cam on the pad
   renderGaragePanel();
   renderer.shadowMap.needsUpdate = true;
@@ -1251,12 +1359,14 @@ function toggleGarage() {
     if (arenaGroup) arenaGroup.visible = false;
     for (const pr of props) pr.mesh.visible = false;
     garageGroup.visible = true;
+    renderer.domElement.style.cursor = "grab";
     setGarageStation(garageStation);
   } else {
     garage = false;
     if (arenaGroup) arenaGroup.visible = true;
     for (const pr of props) pr.mesh.visible = true;
     garageGroup.visible = false;
+    renderer.domElement.style.cursor = "";
     if (garageSaved) {
       pos.set(garageSaved.x, garageSaved.y, garageSaved.z);
       vel.set(garageSaved.vx, garageSaved.vy, garageSaved.vz);
@@ -1271,6 +1381,70 @@ function toggleGarage() {
     renderGaragePanel();
     renderer.shadowMap.needsUpdate = true;
   }
+}
+
+// Garage observer orbit: drag on the canvas swings the fixed camera
+// around the pad, wheel zooms. Only in the garage — the bowl keeps its
+// chase/in-car cams and mouse-free driving.
+{
+  let dragging = false, lastX = 0, lastY = 0;
+  const el = renderer.domElement;
+  el.addEventListener("pointerdown", (e) => {
+    if (!garage || e.button !== 0) return;
+    dragging = true; lastX = e.clientX; lastY = e.clientY;
+    el.setPointerCapture(e.pointerId);
+    el.style.cursor = "grabbing";
+  });
+  el.addEventListener("pointermove", (e) => {
+    if (!dragging || !garage) return;
+    garageCamAz -= (e.clientX - lastX) * 0.005;
+    garageCamEl = THREE.MathUtils.clamp(
+      garageCamEl + (e.clientY - lastY) * 0.004, 0.03, 1.25);
+    lastX = e.clientX; lastY = e.clientY;
+  });
+  const endDrag = () => { dragging = false; if (garage) el.style.cursor = "grab"; };
+  el.addEventListener("pointerup", endDrag);
+  el.addEventListener("pointercancel", endDrag);
+  el.addEventListener("wheel", (e) => {
+    if (!garage) return;
+    e.preventDefault();
+    garageCamDist = THREE.MathUtils.clamp(
+      garageCamDist + Math.sign(e.deltaY) * 3, 18, 75);
+  }, { passive: false });
+}
+
+// TV feed: render the real arena from a chase cam behind the ghost car
+// into the wall screen's texture. Same scene, visibility swapped for
+// the pass (arena+props in, garage+particles out), car mesh moved to
+// the ghost, then everything restored for the main render. Half rate,
+// 512x288 — cheap. Sun/shadow stay where the main view put them, so
+// the feed may lack shadows far from the pad; fine for a TV.
+function renderTvFeed() {
+  const yawErr = Math.atan2(Math.sin(yaw - tvCamYaw), Math.cos(yaw - tvCamYaw));
+  tvCamYaw += yawErr * 0.08;
+  tvCamera.position.set(
+    ghostPos.x - Math.sin(tvCamYaw) * 17,
+    ghostPos.y + 7,
+    ghostPos.z - Math.cos(tvCamYaw) * 17);
+  tvCamera.up.set(0, 1, 0);
+  tvCamera.lookAt(ghostPos.x, ghostPos.y + 1.6, ghostPos.z);
+  const arenaWas = arenaGroup?.visible ?? false;
+  if (arenaGroup) arenaGroup.visible = true;
+  for (const pr of props) pr.mesh.visible = true;
+  garageGroup.visible = false;
+  pPoints.visible = false;
+  windLinesObj.visible = false;
+  car.position.copy(ghostPos);
+  sky.position.copy(tvCamera.position);
+  renderer.setRenderTarget(tvTarget);
+  renderer.render(scene, tvCamera);
+  renderer.setRenderTarget(null);
+  if (arenaGroup) arenaGroup.visible = arenaWas;
+  for (const pr of props) pr.mesh.visible = false;
+  garageGroup.visible = true;
+  pPoints.visible = true;
+  car.position.copy(pos);
+  sky.position.copy(camera.position);
 }
 
 const _pv = new THREE.Vector3(), _pq = new THREE.Quaternion(), _pe = new THREE.Euler();
@@ -2605,6 +2779,8 @@ const _upAxis = new THREE.Vector3(0, 1, 0);
   pond: { ...pond },
   onRoad, roadS, roadLat, roadLength, roadTopY,
   garage, garageStation, garageSpeed, garageTarget,
+  garageCamPreset, garageCamAz, garageCamEl, garageCamDist, tv: graphics.tv,
+  ghost: { x: ghostPos.x, y: ghostPos.y, z: ghostPos.z },
   garageHold, garageBestHold, garageSpinCum,
   driftDeg: THREE.MathUtils.radToDeg(driftAngle),
 });
@@ -2647,6 +2823,12 @@ const _upAxis = new THREE.Vector3(0, 1, 0);
   }
   if (target !== undefined) { garageTarget = target; renderGaragePanel(); }
 };
+(window as unknown as {
+  __garageCam: (preset?: GarageCamPreset, tv?: boolean) => void;
+}).__garageCam = (preset, tv) => {
+  if (preset) setGarageCam(preset);
+  if (tv !== undefined) { graphics.tv = tv; persistGraphics(); renderGaragePanel(); }
+};
 (window as unknown as { __garageOff: () => void }).__garageOff =
   () => { if (garage) toggleGarage(); };
 (window as unknown as { __camPitch: () => number }).__camPitch = () => {
@@ -2665,6 +2847,18 @@ function frame() {
     // Treadmill ground scrolls opposite velocity; car never leaves center.
     garagePadTex.offset.x += (vel.x * dt) / TILE;
     garagePadTex.offset.y -= (vel.z * dt) / TILE;
+    // Arena car on the TV: same velocity/yaw/pitch/roll as the
+    // treadmill car, actually translating through the bowl. Height is
+    // real ground (bowl/road, ignoring the garage flat override) plus
+    // however high the treadmill car is jumping. Driving it out of the
+    // bowl entirely restarts it at the entry point.
+    ghostPos.x += vel.x * dt;
+    ghostPos.z += vel.z * dt;
+    if (Math.hypot(ghostPos.x, ghostPos.z) > tune.arenaSize + wallRun() + 60) {
+      if (garageSaved) ghostPos.set(garageSaved.x, garageSaved.y, garageSaved.z);
+      else ghostPos.set(GARAGE_CENTER.x, 0, GARAGE_CENTER.z);
+    }
+    ghostPos.y = groundHeight(ghostPos.x, ghostPos.z, ghostPos.y, true) + pos.y;
     const dYaw = Math.atan2(Math.sin(yaw - prevYaw), Math.cos(yaw - prevYaw));
     if (garageStation === "spin" && down("ShiftLeft", "ShiftRight"))
       garageSpinCum += Math.abs(dYaw);
@@ -2903,6 +3097,27 @@ function frame() {
     renderer.shadowMap.needsUpdate = true;
   }
   sky.position.copy(camera.position); // dome centered on the viewer
+  if (garage) {
+    // Detached observer: fixed orbit around the pad, watching the car
+    // on the treadmill (and the TV wall behind it). The chase spring
+    // above keeps running underneath so exiting is seamless; in-car
+    // views don't apply in here.
+    for (const o of cockpitHide) o.visible = true;
+    const ce = Math.cos(garageCamEl);
+    camera.position.set(
+      GARAGE_CENTER.x + Math.sin(garageCamAz) * ce * garageCamDist,
+      1.6 + Math.sin(garageCamEl) * garageCamDist,
+      GARAGE_CENTER.z + Math.cos(garageCamAz) * ce * garageCamDist);
+    camera.up.set(0, 1, 0);
+    camera.lookAt(GARAGE_CENTER.x, 2.4, GARAGE_CENTER.z);
+    if (Math.abs(camera.fov - 55) > 0.05) {
+      camera.fov += (55 - camera.fov) * damp(3);
+      camera.updateProjectionMatrix();
+    }
+    sky.position.copy(camera.position);
+    tvFrame++;
+    if (graphics.tv && tvFrame % 2 === 0) renderTvFeed();
+  }
 
   fpsFrames++; fpsTime += dt;
   if (fpsTime >= 0.5) { fps = Math.round(fpsFrames / fpsTime); fpsFrames = 0; fpsTime = 0; }
@@ -2912,7 +3127,7 @@ function frame() {
     slopeAuthority(slopeAngle(groundNormal(pos.x, pos.z, pos.y))) < 0.5);
   const waterText = skipping && inPond(pos.x, pos.z) ? " · skipping!"
     : sinkAmt > 0.4 ? " · sunk — too slow to skip, crawl out or T" : "";
-  const statsText = `${fps} fps · ${graphics.view} cam (C)${garage ? ` · GARAGE ${garageStation} (G exit)` : ""} · drift ${Math.round(THREE.MathUtils.radToDeg(driftAngle))}°${grounded ? "" : " · air"}${onRoad ? " · road" : ""}${waterText}${sliding ? " · sliding — too steep to drive" : ""}${overturned ? " · overturned — R to flip" : ""}`;
+  const statsText = `${fps} fps · ${garage ? `garage ${garageCamPreset} cam (drag/C)` : `${graphics.view} cam (C)`}${garage ? ` · GARAGE ${garageStation} (G exit)` : ""} · drift ${Math.round(THREE.MathUtils.radToDeg(driftAngle))}°${grounded ? "" : " · air"}${onRoad ? " · road" : ""}${waterText}${sliding ? " · sliding — too steep to drive" : ""}${overturned ? " · overturned — R to flip" : ""}`;
   if (statsText !== lastStats) { lastStats = statsText; stats.textContent = statsText; }
   const speedShown = Math.round(speed * (graphics.unit === "mph" ? 2.23694 : 3.6));
   if (speedShown !== lastSpeed) { lastSpeed = speedShown; speedEl.textContent = String(speedShown); }

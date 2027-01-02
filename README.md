@@ -1,5 +1,7 @@
 # hohmanndrift
 
+"One mans drift is another mans treasure"
+
 A car game about not stopping the drift. Drift into a turn and keep going — into a spin, out the other side, still moving. Heavy car, Redline energy, Speed Racer movement.
 
 **[Play it](https://krmrgold.github.io/Hohmann-Drift/)** — Firefox, Chrome, not Brave (it ran badly in Brave on my machine, fine in Firefox and Chrome).

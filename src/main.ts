@@ -35,7 +35,7 @@ const CAM = {
 // the starting defaults until Alex hits "Make default", which saves their
 // own sliders + curves in localStorage; ↺ and Reset all return to that.
 const DEFAULTS: Tuning = {
-  engine: 73, accel: 1, topSpeed: 120, grip: 2.5, driftGrip: 0.2,
+  engine: 73, accel: 1, topSpeed: 180, grip: 2.5, driftGrip: 0.2,
   steer: 2.05, driftTurn: 3.5, spin: 3.2,
   // Angle-control drift: once sideways A/D sets the angle, throttle
   // sustains it. Both 1 = the model as designed; angle control 0 = old.
@@ -173,7 +173,9 @@ type SavedDefault = { tuning: Tuning; curves: Record<CurveKey, Pt[]> };
 // range raised to 64) handback supersedes it.
 // v11: Alex's jump curve (gravity eases late in a held jump) supersedes
 // the flat jump curve in the old save. Setups untouched.
-const DEFAULT_KEY = "hohmanndrift-default-v11";
+// v12: Alex maxed top speed at 180 in The Bean — default now, range
+// raised past it to 260. Setups untouched.
+const DEFAULT_KEY = "hohmanndrift-default-v12";
 const cloneCurves = (src: Record<CurveKey, Pt[]>): Record<CurveKey, Pt[]> =>
   Object.fromEntries(
     (Object.keys(CURVE_X) as CurveKey[]).map((k) => [k, src[k].map((p) => [...p] as Pt)]),
@@ -276,7 +278,7 @@ const SHAPE_SLIDERS: SliderDef[] = [
 const SLIDERS: SliderDef[] = [
   ["engine", "Engine", 8, 130, 1, "Raw push from the motor."],
   ["accel", "Acceleration (launch punch)", 0, 3, 0.05, "How hard it launches off the line."],
-  ["topSpeed", "Top speed", 15, 180, 1, "Fastest the car will go."],
+  ["topSpeed", "Top speed", 15, 260, 1, "Fastest the car will go."],
   ["grip", "Grip", 1, 16, 0.1, "How hard tires hold the road normally."],
   ["driftGrip", "Grip while drifting", 0, 5, 0.1, "Tire hold while Shift-drifting. Low = slidey."],
   ["steer", "Steering", 0.5, 3.5, 0.05, "How sharply it turns. In the air, A/D alone turns gently at this rate."],

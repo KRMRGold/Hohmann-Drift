@@ -81,10 +81,10 @@ const CARS: Record<CarId, { label: string; shape: CarShape }> = {
       cabinPos: 0.45, cabinSize: 1.3, wheelSize: 1.3,
     },
   },
-  // Alex's friend made this one: no nose, short, narrow, tall, cabin
+  // The Bean — Alex's friend made this one: no nose, short, narrow, tall, cabin
   // all the way back, big wheels. Several sliders at their extremes.
   friend: {
-    label: "Friend car",
+    label: "The Bean",
     shape: {
       nose: 0, bodyLength: 3.4, bodyWidth: 1.4, bodyHeight: 2.4,
       cabinPos: -1.6, cabinSize: 1.3, wheelSize: 1.8,
@@ -3495,7 +3495,7 @@ function frame() {
     const cs2 = tune.cabinSize, W2 = tune.bodyWidth;
     const halfL = tune.bodyLength / 2;
     if (graphics.view === "cockpit") {
-      // Clamped inside the body: at extreme shapes (friend car: cabin
+      // Clamped inside the body: at extreme shapes (The Bean: cabin
       // all the way back, narrow, tall) the raw offset sat behind the
       // car / inside the roof, so geometry filled the view.
       _off.set(
@@ -3506,7 +3506,7 @@ function frame() {
     } else if (graphics.view === "hood") {
       // Over the hood itself, ahead of the windshield at any shape —
       // cabin-relative placement clipped into the glass on the
-      // friend car (cabin -1.6) and blocked the view.
+      // The Bean (cabin -1.6) and blocked the view.
       const hoodZ = Math.max(tune.cabinPos + 0.8 * cs2, carDims.front - (1.6 + tune.nose) * 0.45);
       _off.set(0, carDims.topY + 0.55 + 0.35 * tune.bodyHeight, hoodZ);
       _look.set(0, carDims.topY - 0.25, carDims.front + 8);

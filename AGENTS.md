@@ -7,7 +7,7 @@ One doc for design, architecture, and workflow, so sessions stay consistent. Kee
 - **Drift with teeth.** Drift into a turn and continue it into a spin, out the other side, still moving. Speed Racer movement, Redline energy, heavier Rocket League-ish handling.
 - The car is a platforming character: jump, drift, spin, barrel roll, front/back flip. How moves are done is the game.
 - Playground first (BeamNG-style bowl, lots to test movement on), puzzly trials later if the movement earns it. Garage with omni-treadmill + TV arena feed is the test rig and eventual car picker.
-- Two cars: Muscle (main, long nose) and Friend car (a friend's shape). Hovercars are a later idea, same controller, different parameters.
+- Two cars: Muscle (main, long nose) and The Bean (a friend's shape). Hovercars are a later idea, same controller, different parameters.
 
 ## Design rules
 

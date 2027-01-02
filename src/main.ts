@@ -903,7 +903,7 @@ function tileTexture(): THREE.CanvasTexture {
   g.beginPath(); g.moveTo(64, 0); g.lineTo(64, 128); g.moveTo(0, 64); g.lineTo(128, 64); g.stroke();
   const tex = new THREE.CanvasTexture(c);
   tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
-  tex.anisotropy = 4;
+  tex.anisotropy = Math.min(16, renderer.capabilities.getMaxAnisotropy());
   tex.colorSpace = THREE.SRGBColorSpace;
   return tex;
 }
@@ -952,7 +952,7 @@ function roadTexture(): THREE.CanvasTexture {
   g.fillStyle = "#ffd23c"; g.fillRect(124, 0, 8, 118); // center dash
   roadTex = new THREE.CanvasTexture(c);
   roadTex.wrapS = roadTex.wrapT = THREE.RepeatWrapping;
-  roadTex.anisotropy = 4;
+  roadTex.anisotropy = Math.min(16, renderer.capabilities.getMaxAnisotropy());
   roadTex.colorSpace = THREE.SRGBColorSpace;
   return roadTex;
 }
@@ -1211,6 +1211,12 @@ type Prop = {
   mesh: THREE.Mesh; vel: THREE.Vector3; angVel: THREE.Vector3;
   radius: number; rest: number; mass: number; kind: "cone" | "block";
   home: THREE.Vector3; cool: number; wasInPond: boolean;
+  // Physics pose vs previous-tick pose, for render interpolation.
+  // mesh.position is the physics state inside updateProps, so the
+  // interpolated pose is written to the mesh only after stepping and
+  // restored from physPos/physQuat before the next tick.
+  physPos: THREE.Vector3; physQuat: THREE.Quaternion;
+  prevPos: THREE.Vector3; prevQuat: THREE.Quaternion;
 };
 const props: Prop[] = [];
 {
@@ -1223,7 +1229,9 @@ const props: Prop[] = [];
     scene.add(cone);
     props.push({ mesh: cone, vel: new THREE.Vector3(), angVel: new THREE.Vector3(),
       radius: 0.55, rest: 0.4, mass: 1, kind: "cone",
-      home: cone.position.clone(), cool: 0, wasInPond: false });
+      home: cone.position.clone(), cool: 0, wasInPond: false,
+      physPos: cone.position.clone(), physQuat: new THREE.Quaternion(),
+      prevPos: cone.position.clone(), prevQuat: new THREE.Quaternion() });
   }
   const blockMat = new THREE.MeshLambertMaterial({ color: 0x8b95ad });
   for (const [x, z, sz] of [[-55, 80, 7], [58, 140, 9], [-70, -62, 8], [52, -88, 6], [-125, -125, 11], [150, 14, 8], [-150, 40, 8], [20, 185, 10]] as const) {
@@ -1233,13 +1241,17 @@ const props: Prop[] = [];
     scene.add(b);
     props.push({ mesh: b, vel: new THREE.Vector3(), angVel: new THREE.Vector3(),
       radius: sz * 0.55, rest: sz * 0.46, mass: (sz / 3) ** 2, kind: "block",
-      home: b.position.clone(), cool: 0, wasInPond: false });
+      home: b.position.clone(), cool: 0, wasInPond: false,
+      physPos: b.position.clone(), physQuat: new THREE.Quaternion(),
+      prevPos: b.position.clone(), prevQuat: new THREE.Quaternion() });
   }
 }
 function resetProps() {
   for (const pr of props) {
     pr.mesh.position.copy(pr.home);
     pr.mesh.quaternion.identity();
+    pr.physPos.copy(pr.home); pr.prevPos.copy(pr.home);
+    pr.physQuat.identity(); pr.prevQuat.identity();
     pr.vel.set(0, 0, 0); pr.angVel.set(0, 0, 0); pr.cool = 0;
   }
   renderer.shadowMap.needsUpdate = true;
@@ -1626,9 +1638,9 @@ function renderTvFeed() {
   for (const pr of props) pr.mesh.visible = false;
   garageGroup.visible = true;
   pPoints.visible = true;
-  car.position.copy(pos);
-  car.rotation.y = yaw;
-  body.rotation.set(pitch, 0, roll);
+  car.position.copy(renderPos);
+  car.rotation.y = renderYaw;
+  body.rotation.set(renderPitch, 0, renderRoll);
   sky.position.copy(camera.position);
 }
 
@@ -1812,21 +1824,21 @@ function updateWind(dt: number, speedFrac: number) {
   wMat.opacity = 0.4 * Math.min(1, amt);
   windLinesObj.visible = amt > 0.02;
   if (!windLinesObj.visible) return;
-  const sp = Math.hypot(vel.x, vel.z) || 1;
-  const dx = vel.x / sp, dz = vel.z / sp;
+  const sp = Math.hypot(renderVel.x, renderVel.z) || 1;
+  const dx = renderVel.x / sp, dz = renderVel.z / sp;
   const len = 1.2 + sp * 0.055;
   for (let i = 0; i < W_MAX; i++) {
     wState[i * 4 + 3] -= dt;
     if (wState[i * 4 + 3] <= 0) {
       // Respawn ahead/side of the car, in a shell the camera can see.
       const a = Math.random() * Math.PI * 2, rr = 5 + Math.random() * 13;
-      wState[i * 4] = pos.x + Math.cos(a) * rr + dx * 8;
-      wState[i * 4 + 1] = pos.y + 0.4 + Math.random() * 5.5;
-      wState[i * 4 + 2] = pos.z + Math.sin(a) * rr + dz * 8;
+      wState[i * 4] = renderPos.x + Math.cos(a) * rr + dx * 8;
+      wState[i * 4 + 1] = renderPos.y + 0.4 + Math.random() * 5.5;
+      wState[i * 4 + 2] = renderPos.z + Math.sin(a) * rr + dz * 8;
       wState[i * 4 + 3] = 0.25 + Math.random() * 0.5;
     }
-    wState[i * 4] -= vel.x * dt * 0.92;
-    wState[i * 4 + 2] -= vel.z * dt * 0.92;
+    wState[i * 4] -= renderVel.x * dt * 0.92;
+    wState[i * 4 + 2] -= renderVel.z * dt * 0.92;
     const x = wState[i * 4], y = wState[i * 4 + 1], z = wState[i * 4 + 2];
     wPos.set([x, y, z, x - dx * len, y, z - dz * len], i * 6);
   }
@@ -3153,11 +3165,11 @@ const _qYaw = new THREE.Quaternion(), _qBody = new THREE.Quaternion();
 const _upAxis = new THREE.Vector3(0, 1, 0);
 // Tiny hooks so headless tests can read camera distance/lag/framing.
 (window as unknown as { __camDist: () => number }).__camDist = () =>
-  Math.hypot(camera.position.x - pos.x, camera.position.z - pos.z);
+  Math.hypot(camera.position.x - renderPos.x, camera.position.z - renderPos.z);
 (window as unknown as { __camYawErr: () => number }).__camYawErr = () =>
   Math.atan2(Math.sin(yaw - camYaw), Math.cos(yaw - camYaw));
 (window as unknown as { __carScreen: () => [number, number] }).__carScreen = () => {
-  const v = new THREE.Vector3(pos.x, pos.y + 0.7, pos.z).project(camera);
+  const v = new THREE.Vector3(renderPos.x, renderPos.y + 0.7, renderPos.z).project(camera);
   return [v.x, v.y];
 };
 (window as unknown as { __state: () => unknown }).__state = () => ({
@@ -3211,6 +3223,14 @@ const _upAxis = new THREE.Vector3(0, 1, 0);
   };
 (window as unknown as { __view: () => string }).__view = () => graphics.view;
 (window as unknown as { __physSteps: () => number }).__physSteps = () => physSteps;
+// Render-interpolation hooks: interpolated pose + alpha, so headless
+// tests can prove frame-to-frame motion is even, not 1-step/3-step jumps.
+(window as unknown as { __renderState: () => unknown }).__renderState = () => ({
+  x: renderPos.x, y: renderPos.y, z: renderPos.z,
+  vx: renderVel.x, vy: renderVel.y, vz: renderVel.z,
+  yaw: renderYaw, pitch: renderPitch, roll: renderRoll, alpha: renderAlpha,
+  camX: camera.position.x, camY: camera.position.y, camZ: camera.position.z,
+});
 (window as unknown as { __setOrientation: (p: number, r: number, o: boolean) => void })
   .__setOrientation = (p, r, o) => { pitch = p; roll = r; pitchVel = rollVel = 0; overturned = o; grounded = true; vel.set(0, 0, 0); };
 (window as unknown as {
@@ -3248,6 +3268,54 @@ const _upAxis = new THREE.Vector3(0, 1, 0);
 // beyond 0.1s is dropped (slow-motion under heavy lag, not a spiral).
 const PHYS_DT = 1 / 120;
 let physAcc = 0, physSteps = 0;
+// Render interpolation (the dragging/shaking fix): physics ticks at a
+// fixed 120 Hz, but displays don't — a 60 Hz frame is ~2 ticks, and
+// rAF jitter makes frames alternate 1 tick / 3 ticks. Drawing the raw
+// physics pose made the car advance in uneven jumps (and the chase
+// camera, anchored to that pose, shook with it) even though the
+// simulation itself was smooth. So keep the previous tick's pose and
+// draw the blend prev->current by the accumulator remainder. Costs
+// up to one tick (8.3 ms) of visual latency, buys even motion at any
+// refresh rate. Physics state (pos/vel/yaw...) is untouched; only
+// the mesh, camera and effects read the render pose.
+const prevPos = pos.clone(), prevVel = vel.clone();
+let prevYawS = yaw, prevPitchS = pitch, prevRollS = roll;
+const renderPos = pos.clone(), renderVel = vel.clone();
+let renderYaw = yaw, renderPitch = pitch, renderRoll = roll;
+let renderAlpha = 0;
+const _wrapPi = (a: number) => Math.atan2(Math.sin(a), Math.cos(a));
+function snapshotPrevTick() {
+  prevPos.copy(pos); prevVel.copy(vel);
+  prevYawS = yaw; prevPitchS = pitch; prevRollS = roll;
+  for (const pr of props) {
+    pr.prevPos.copy(pr.physPos);
+    pr.prevQuat.copy(pr.physQuat);
+  }
+}
+function computeRenderPose() {
+  renderAlpha = THREE.MathUtils.clamp(physAcc / PHYS_DT, 0, 1);
+  // Teleport/reset/out-of-world recovery inside a tick: don't smear
+  // the car across the arena interpolating from where it was.
+  if (prevPos.distanceToSquared(pos) > 16
+      || Math.abs(_wrapPi(yaw - prevYawS)) > 0.75
+      || Math.abs(_wrapPi(pitch - prevPitchS)) > 0.75
+      || Math.abs(_wrapPi(roll - prevRollS)) > 0.75) {
+    snapshotPrevTick();
+    renderAlpha = 1;
+  }
+  renderPos.lerpVectors(prevPos, pos, renderAlpha);
+  renderVel.lerpVectors(prevVel, vel, renderAlpha);
+  renderYaw = prevYawS + _wrapPi(yaw - prevYawS) * renderAlpha;
+  renderPitch = prevPitchS + _wrapPi(pitch - prevPitchS) * renderAlpha;
+  renderRoll = prevRollS + _wrapPi(roll - prevRollS) * renderAlpha;
+  for (const pr of props) {
+    if (pr.prevPos.distanceToSquared(pr.physPos) > 16) {
+      pr.prevPos.copy(pr.physPos); pr.prevQuat.copy(pr.physQuat);
+    }
+    pr.mesh.position.lerpVectors(pr.prevPos, pr.physPos, renderAlpha);
+    pr.mesh.quaternion.slerpQuaternions(pr.prevQuat, pr.physQuat, renderAlpha);
+  }
+}
 function frame() {
   requestAnimationFrame(frame);
   const frameDt = clock.getDelta();
@@ -3255,16 +3323,28 @@ function frame() {
   const prevYaw = yaw, prevPitch = pitch, prevRoll = roll;
   const wasGroundedFrame = grounded, prevAirTime = airTime;
   physAcc = Math.min(physAcc + frameDt, 0.1);
+  // Props: mesh holds last frame's interpolated pose; restore the
+  // physics pose before stepping (updateProps treats mesh as state).
+  for (const pr of props) {
+    pr.mesh.position.copy(pr.physPos);
+    pr.mesh.quaternion.copy(pr.physQuat);
+  }
   while (physAcc >= PHYS_DT) {
+    snapshotPrevTick();
     step(PHYS_DT);
     if (!garage) updateProps(PHYS_DT);
+    for (const pr of props) {
+      pr.physPos.copy(pr.mesh.position);
+      pr.physQuat.copy(pr.mesh.quaternion);
+    }
     physAcc -= PHYS_DT;
     physSteps++;
   }
+  computeRenderPose();
   if (garage) {
     // Treadmill ground scrolls opposite velocity; car never leaves center.
-    garagePadTex.offset.x += (vel.x * dt) / TILE;
-    garagePadTex.offset.y -= (vel.z * dt) / TILE;
+    garagePadTex.offset.x += (renderVel.x * dt) / TILE;
+    garagePadTex.offset.y -= (renderVel.z * dt) / TILE;
     // Arena car on the TV: the treadmill car's exact state,
     // translating through the bowl. Position advances by the exact
     // per-substep displacement the treadmill pin discarded (not
@@ -3339,14 +3419,14 @@ function frame() {
     const spNow = Math.hypot(vel.x, vel.z);
     if (spNow > 10 && driftAngle > 0.3) {
       smokeAcc += dt * 110 * tune.smoke * Math.min(1, driftAngle / 1.2);
-      const fx2 = Math.sin(yaw), fz2 = Math.cos(yaw);
+      const fx2 = Math.sin(renderYaw), fz2 = Math.cos(renderYaw);
       while (smokeAcc >= 1) {
         smokeAcc -= 1;
         const side = Math.random() < 0.5 ? -1 : 1;
         spawnP(
-          pos.x - fx2 * tune.bodyLength * 0.32 + fz2 * side * tune.bodyWidth * 0.42,
-          pos.y + 0.35,
-          pos.z - fz2 * tune.bodyLength * 0.32 - fx2 * side * tune.bodyWidth * 0.42,
+          renderPos.x - fx2 * tune.bodyLength * 0.32 + fz2 * side * tune.bodyWidth * 0.42,
+          renderPos.y + 0.35,
+          renderPos.z - fz2 * tune.bodyLength * 0.32 - fx2 * side * tune.bodyWidth * 0.42,
           -vel.x * 0.12 + (Math.random() - 0.5) * 2, 1.2 + Math.random() * 1.6,
           -vel.z * 0.12 + (Math.random() - 0.5) * 2,
           0.7 + Math.random() * 0.7, 2.2 + Math.random() * 2, 5, -1.5, 0.32,
@@ -3355,24 +3435,25 @@ function frame() {
     }
   }
   updateParticles(dt);
-  updateWind(dt, Math.min(1, Math.hypot(vel.x, vel.z) / tune.topSpeed));
+  updateWind(dt, Math.min(1, Math.hypot(renderVel.x, renderVel.z) / tune.topSpeed));
   if (waterMat) waterMat.opacity = 0.76 + 0.07 * Math.sin(performance.now() / 480);
 
-  car.position.copy(pos);
-  car.rotation.y = yaw;
-  body.rotation.set(pitch, 0, roll);
-  const wheelSpin = vel.dot(fwd.set(Math.sin(yaw), 0, Math.cos(yaw))) * dt / wheelRadius;
+  car.position.copy(renderPos);
+  car.rotation.y = renderYaw;
+  body.rotation.set(renderPitch, 0, renderRoll);
+  const wheelSpin = renderVel.dot(fwd.set(Math.sin(renderYaw), 0, Math.cos(renderYaw))) * dt / wheelRadius;
   const steerInput = (down("KeyA", "ArrowLeft") ? 1 : 0) - (down("KeyD", "ArrowRight") ? 1 : 0);
   wheels.forEach((w, i) => {
     w.spin.rotation.x += wheelSpin;
-    if (i < 2) w.pivot.rotation.y = steerInput * 0.42;
+    if (i < 2) w.pivot.rotation.y +=
+      (steerInput * 0.42 - w.pivot.rotation.y) * Math.min(1, dt * 14);
   });
   // Negative: A (steerInput +1) must turn the wheel left on screen.
   if (steeringWheel) steeringWheel.rotation.z +=
     (-steerInput * 1.9 - steeringWheel.rotation.z) * Math.min(1, dt * 10);
 
   // Spring chase cam: anchor behind the car, camera springs after it.
-  const speed = Math.hypot(vel.x, vel.z);
+  const speed = Math.hypot(renderVel.x, renderVel.z);
   const smooth = Math.max(tune.camSmooth, 0.05);
   const damp = (rate: number) => 1 - Math.exp(-(rate / smooth) * dt);
   camSpeedFrac += (THREE.MathUtils.clamp(speed / tune.topSpeed, 0, 1) - camSpeedFrac) * damp(0.6);
@@ -3383,9 +3464,9 @@ function frame() {
     + tune.camSpinPull * camSpinAmt);
   const desiredHeight = tune.camHeight * curveMul("camHeight", camSpeedFrac);
   if (camDistState < 0) { // first frame: start exactly at desired
-    camYaw = yaw; camDistState = desiredDist; camHeightState = desiredHeight;
-    camPos.set(pos.x - Math.sin(camYaw) * camDistState, pos.y + camHeightState,
-      pos.z - Math.cos(camYaw) * camDistState);
+    camYaw = renderYaw; camDistState = desiredDist; camHeightState = desiredHeight;
+    camPos.set(renderPos.x - Math.sin(camYaw) * camDistState, renderPos.y + camHeightState,
+      renderPos.z - Math.cos(camYaw) * camDistState);
     camVel.set(0, 0, 0);
     camLookOffset.set(0, 0, 0);
   }
@@ -3395,7 +3476,7 @@ function frame() {
   // camera off to the side at exactly the drift angles the pad tests.
   // The guide lines still mark velocity ± target, so nose-on-guide reads
   // as the drift angle from behind the car.
-  const camHeading = yaw;
+  const camHeading = renderYaw;
   const yawErr = Math.atan2(Math.sin(camHeading - camYaw), Math.cos(camHeading - camYaw));
   // Garage: follow yaw tightly so the camera stays on the car's tail
   // while a drift builds — the bowl's lazy lag reads as "not behind the
@@ -3404,13 +3485,13 @@ function frame() {
   camDistState += (desiredDist - camDistState) * damp(0.45);
   camHeightState += (desiredHeight - camHeightState) * damp(0.9);
   camAnchor.set(
-    pos.x - Math.sin(camYaw) * camDistState,
-    pos.y + camHeightState,
-    pos.z - Math.cos(camYaw) * camDistState,
+    renderPos.x - Math.sin(camYaw) * camDistState,
+    renderPos.y + camHeightState,
+    renderPos.z - Math.cos(camYaw) * camDistState,
   );
   // Teleport (T reset): snap instead of springing across the lot.
   if (camPos.distanceTo(camAnchor) > camDistState * 3) {
-    camPos.copy(camAnchor); camVel.set(0, 0, 0); camYaw = yaw;
+    camPos.copy(camAnchor); camVel.set(0, 0, 0); camYaw = renderYaw;
   }
   // Critically-damped spring by default: accel = k*(anchor-pos) - c*vel
   // with c = 2*sqrt(k)*damping. Damping is against velocity relative to
@@ -3426,10 +3507,12 @@ function frame() {
   // car in the bowl, but on the garage treadmill the car is pinned and
   // the anchor doesn't move — damping against the car's (virtual)
   // velocity there shoved the camera sideways off the car's tail.
-  const anchorVx = garage ? 0 : vel.x;
-  const anchorVy = garage ? 0 : vel.y;
-  const anchorVz = garage ? 0 : vel.z;
-  const sub = 4, sdt = dt / sub;
+  const anchorVx = garage ? 0 : renderVel.x;
+  const anchorVy = garage ? 0 : renderVel.y;
+  const anchorVz = garage ? 0 : renderVel.z;
+  // Substep at a fixed max rate, not a fixed count: 4 substeps of a
+  // jittery frame dt made the spring itself integrate unevenly.
+  const sub = Math.max(1, Math.ceil(dt * 240)), sdt = dt / sub;
   for (let i = 0; i < sub; i++) {
     camVel.x += (k * (camAnchor.x - camPos.x) - c * (camVel.x - anchorVx)) * sdt;
     camVel.y += (k * (camAnchor.y - camPos.y) - c * (camVel.y - anchorVy)) * sdt;
@@ -3439,14 +3522,27 @@ function frame() {
   // Distance band: radial clamp around the slow desired distance. Generous
   // (±1.25) so the spring still shapes turns, tight enough that throttle,
   // brake and steering can't pump the camera in and out.
-  const dx = camPos.x - pos.x, dz = camPos.z - pos.z;
+  const dx = camPos.x - renderPos.x, dz = camPos.z - renderPos.z;
   const horiz = Math.hypot(dx, dz);
   const banded = THREE.MathUtils.clamp(horiz, Math.max(2, camDistState - 1.25), camDistState + 1.25);
   if (horiz > 0.001 && banded !== horiz) {
-    camPos.x = pos.x + (dx / horiz) * banded;
-    camPos.z = pos.z + (dz / horiz) * banded;
+    camPos.x = renderPos.x + (dx / horiz) * banded;
+    camPos.z = renderPos.z + (dz / horiz) * banded;
+    // Kill the radial spring velocity the clamp just overruled, or
+    // the spring keeps pushing into the band edge and the camera
+    // buzzes against it frame to frame.
+    const nx = dx / horiz, nz = dz / horiz;
+    const radial = (camVel.x - anchorVx) * nx + (camVel.z - anchorVz) * nz;
+    if ((banded < horiz && radial > 0) || (banded > horiz && radial < 0)) {
+      camVel.x -= radial * nx;
+      camVel.z -= radial * nz;
+    }
   }
-  camPos.y = Math.max(camPos.y, groundHeight(camPos.x, camPos.z, pos.y) + 1.1); // never under the bowl
+  const camFloorY = groundHeight(camPos.x, camPos.z, renderPos.y) + 1.1;
+  if (camPos.y < camFloorY) { // never under the bowl
+    camPos.y = camFloorY;
+    if (camVel.y < anchorVy) camVel.y = anchorVy;
+  }
   camera.position.copy(camPos);
   // Aim at the car itself, not the ground ahead of it. Velocity
   // lookahead only nudges the
@@ -3456,7 +3552,7 @@ function frame() {
   // stays level — up is always world up, however the car rolls/flips.
   // No velocity lookahead on the treadmill: the car isn't going anywhere,
   // so the offset would just aim the camera off the car's nose in a drift.
-  tmp.copy(vel).multiplyScalar(garage ? 0 : tune.camLookahead);
+  tmp.copy(renderVel).multiplyScalar(garage ? 0 : tune.camLookahead);
   tmp.y = 0;
   if (tmp.length() > 3.5) tmp.setLength(3.5);
   // Smooth only the lookahead OFFSET, never the world-space aim point:
@@ -3465,7 +3561,7 @@ function frame() {
   // car had been and the car drove out of frame. Offset smoothing is
   // the same relative-damping trick the spring uses — no trail.
   camLookOffset.lerp(tmp, damp(6));
-  camTarget.set(pos.x + camLookOffset.x, pos.y, pos.z + camLookOffset.z);
+  camTarget.set(renderPos.x + camLookOffset.x, renderPos.y, renderPos.z + camLookOffset.z);
   // Pitch lock: the camera must not tilt down (or up) just because the
   // car started moving. Spring lag, lookahead and the distance band all
   // move the aim point around, and aiming straight at it turned that
@@ -3521,16 +3617,16 @@ function frame() {
     // bunch of flips the two could disagree and the car left the
     // first-person frame entirely.
     const carQuat = _qYaw.copy(car.quaternion).multiply(body.quaternion);
-    camera.position.copy(pos).add(_off.applyQuaternion(carQuat));
+    camera.position.copy(renderPos).add(_off.applyQuaternion(carQuat));
     camera.up.set(0, 1, 0).applyQuaternion(carQuat);
-    camera.lookAt(tmp.copy(pos).add(_look.applyQuaternion(carQuat)));
+    camera.lookAt(tmp.copy(renderPos).add(_look.applyQuaternion(carQuat)));
   }
   // Sun snaps to a 4-unit grid around the car; shadow map re-renders only
   // when the snapped center actually moves (see shadowMap.autoUpdate).
   // Sun light rides the azimuth/elevation sliders, snapped to a 4-unit
   // grid around the car; shadow map re-renders only when the snapped
   // center moves or the sun itself was dragged (updateSky flags it).
-  const sunCx = Math.round(pos.x / 4) * 4, sunCz = Math.round(pos.z / 4) * 4;
+  const sunCx = Math.round(renderPos.x / 4) * 4, sunCz = Math.round(renderPos.z / 4) * 4;
   if (sunCx !== lastSunCx || sunCz !== lastSunCz) {
     lastSunCx = sunCx; lastSunCz = sunCz;
     const sd = sunDirection();
@@ -3560,13 +3656,13 @@ function frame() {
     if (graphics.tv) renderTvFeed(); // every frame: feed matches the pad
   }
 
-  fpsFrames++; fpsTime += dt;
+  fpsFrames++; fpsTime += frameDt; // real frame time: capped dt reported ~30fps even at 700ms frames
   if (fpsTime >= 0.5) { fps = Math.round(fpsFrames / fpsTime); fpsFrames = 0; fpsTime = 0; }
   // DOM writes only when the text actually changes — writing textContent
   // every frame forces style/layout work for nothing.
   const sliding = grounded && !overturned && (slideLatch ||
-    slopeAuthority(slopeAngle(groundNormal(pos.x, pos.z, pos.y))) < 0.5);
-  const waterText = skipping && inPond(pos.x, pos.z) ? " · skipping!"
+    slopeAuthority(slopeAngle(groundNormal(renderPos.x, renderPos.z, renderPos.y))) < 0.5);
+  const waterText = skipping && inPond(renderPos.x, renderPos.z) ? " · skipping!"
     : sinkAmt > 0.4 ? " · sunk — too slow to skip, crawl out or T" : "";
   const statsText = `${fps} fps · ${garage ? `garage ${garageCamPreset} cam (drag/C)` : `${graphics.view} cam (C)`}${garage ? ` · GARAGE ${garageStation} (G exit)` : ""} · drift ${Math.round(THREE.MathUtils.radToDeg(driftAngle))}°${grounded ? "" : " · air"}${onRoad ? " · road" : ""}${waterText}${sliding ? " · sliding — too steep to drive" : ""}${overturned ? " · overturned — R to flip" : ""}`;
   if (statsText !== lastStats) { lastStats = statsText; stats.textContent = statsText; }

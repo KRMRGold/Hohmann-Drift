@@ -2,9 +2,9 @@
 
 A car game about not stopping the drift. Drift into a turn and keep going — into a spin, out the other side, still moving. Heavy car, Redline energy, Speed Racer movement.
 
-**[Play it](https://krmrgold.github.io/Hohmann-Drift/)** — Chrome, not Brave (it ran badly in Brave on my machine, fine in Chrome).
+**[Play it](https://krmrgold.github.io/Hohmann-Drift/)** — Firefox, Chrome, not Brave (it ran badly in Brave on my machine, fine in Firefox and Chrome).
 
-Right now it's a movement prototype in a big white-tiled bowl: quarter-pipe walls you launch off and land back in, ramps, a pond you skip across at speed, cones and blocks you can send flying, and a spline-built spiral tower you drift up with tight elevated S-turns back down. Two cars — Muscle, and Friend car (a friend's shape). The sliders are the point: tweak how it feels, hit Copy JSON, paste it back.
+Right now it's a movement prototype in a big white-tiled bowl: quarter-pipe walls you launch off and land back in, ramps, a pond you skip across at speed, cones and blocks you can send flying, and a spline-built spiral tower you drift up with tight elevated S-turns back down. Two cars — Muscle, and The Bean (tractor like shape). The sliders are the point: tweak how it feels, hit Copy JSON, paste it back.
 
 ## Controls
 

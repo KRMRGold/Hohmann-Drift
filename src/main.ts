@@ -1,7 +1,7 @@
 import * as THREE from "three";
 import "./style.css";
 
-// hohmanndrift v0.14.0 — movement prototype + garage test mode (G):
+// hohmanndrift v0.14.1 — movement prototype + garage test mode (G):
 // detached observer camera watching the treadmill, TV wall showing the
 // same car driving the real arena (weird-VR rig).
 // The whole point: drift into a turn and keep going, into a spin, out the
@@ -325,9 +325,16 @@ let garageSaved: {
 // Drag to orbit, wheel to zoom, presets side / front / three-quarter
 // (panel buttons or C). And a TV wall behind the pad shows the same
 // car driving the real arena: the treadmill is the controller, the
-// screen is the weird-VR feed. The arena ("ghost") car integrates the
-// treadmill velocity from where you entered the garage, same yaw /
-// pitch / roll, ground height from the real bowl/road surface.
+// screen is the weird-VR feed. The arena ("ghost") car is the SAME
+// state as the treadmill car, not a re-simulation: each physics
+// substep's exact displacement (the movement the treadmill pin
+// throws away) is accumulated and applied to the ghost, and its
+// velocity / yaw / pitch / roll are copied verbatim every frame.
+// Only its ground height comes from the real bowl/road surface
+// under it. (Alex 2027-01-01: the two cars didn't match — the ghost
+// used to integrate end-of-frame velocity once per frame, the TV
+// camera lagged yaw behind a slow lerp, and the feed rendered at
+// half rate, so drift angle/speed/heading all read differently.)
 type GarageCamPreset = "three-quarter" | "side" | "front";
 let garageCamPreset: GarageCamPreset = "three-quarter";
 let garageCamAz = 0.55, garageCamEl = 0.33, garageCamDist = 43;
@@ -345,7 +352,13 @@ function setGarageCam(preset: GarageCamPreset) {
   renderGaragePanel();
 }
 const ghostPos = new THREE.Vector3(0, 0, -12); // arena car on the TV
-let tvCamYaw = 0, tvFrame = 0;
+const ghostVel = new THREE.Vector3();           // verbatim copy of vel
+let ghostYaw = 0, ghostPitch = 0, ghostRoll = 0; // verbatim yaw/pitch/roll
+let ghostGroundY = 0; // real ground under the ghost (pos.y rides on top)
+// Exact treadmill displacement per physics substep, drained into
+// ghostPos once per frame in frame().
+const ghostDelta = { x: 0, z: 0 };
+let tvCamYaw = 0;
 
 const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: "high-performance" });
 renderer.setPixelRatio(graphics.renderScale);
@@ -478,8 +491,8 @@ const RAMPS: RampDef[] = [
 const arenaScale = () => THREE.MathUtils.clamp(tune.arenaSize / 240, 0.45, 2.9);
 const rampLength = (r: RampDef) =>
   r.length * arenaScale() * THREE.MathUtils.clamp(tune.rampHeight / 3.2, 1, 3.4);
-function rampHeightAt(x: number, z: number): number {
-  if (garage) return 0; // treadmill pad is flat
+function rampHeightAt(x: number, z: number, ignoreGarage = false): number {
+  if (garage && !ignoreGarage) return 0; // treadmill pad is flat
   let h = 0;
   const as = arenaScale();
   for (const r of RAMPS) {
@@ -492,8 +505,8 @@ function rampHeightAt(x: number, z: number): number {
   }
   return h;
 }
-function baseGroundHeight(x: number, z: number): number {
-  return Math.max(bowlHeight(x, z), rampHeightAt(x, z));
+function baseGroundHeight(x: number, z: number, ignoreGarage = false): number {
+  return Math.max(bowlHeight(x, z), rampHeightAt(x, z, ignoreGarage));
 }
 
 // --- spline road: spiral tower + elevated tight turns --------------------
@@ -702,7 +715,7 @@ function surfaceAt(x: number, z: number, refY: number, ignoreGarage = false): Su
     _surf.road = false; _surf.lat = 0; _surf.s = 0;
     return _surf;
   }
-  const base = baseGroundHeight(x, z);
+  const base = baseGroundHeight(x, z, ignoreGarage);
   const hit = roadQuery(x, z, refY, roadHalf());
   if (hit && hit.h >= base - 0.1) {
     _surf.h = hit.h; _surf.nx = hit.nx; _surf.ny = hit.ny; _surf.nz = hit.nz;
@@ -710,8 +723,8 @@ function surfaceAt(x: number, z: number, refY: number, ignoreGarage = false): Su
     return _surf;
   }
   const e = 0.4;
-  let gx = (baseGroundHeight(x + e, z) - baseGroundHeight(x - e, z)) / (2 * e);
-  let gz = (baseGroundHeight(x, z + e) - baseGroundHeight(x, z - e)) / (2 * e);
+  let gx = (baseGroundHeight(x + e, z, ignoreGarage) - baseGroundHeight(x - e, z, ignoreGarage)) / (2 * e);
+  let gz = (baseGroundHeight(x, z + e, ignoreGarage) - baseGroundHeight(x, z - e, ignoreGarage)) / (2 * e);
   const g = Math.hypot(gx, gz), maxG = Math.tan(THREE.MathUtils.degToRad(80));
   if (g > maxG) { gx *= maxG / g; gz *= maxG / g; }
   const nl = Math.hypot(gx, 1, gz);
@@ -1342,9 +1355,15 @@ function setGarageStation(id: GarageStation) {
   vel.set(0, 0, id === "jump" ? 0 : garageSpeed);
   // Arena car on the TV starts where you entered the garage (or spawn),
   // facing the treadmill car's way. Station reset (T) restarts it too.
+  // Its state is the treadmill car's state verbatim from here on.
   if (garageSaved) ghostPos.set(garageSaved.x, garageSaved.y, garageSaved.z);
   else ghostPos.set(GARAGE_CENTER.x, 0, GARAGE_CENTER.z);
-  tvCamYaw = yaw;
+  ghostGroundY = groundHeight(ghostPos.x, ghostPos.z, ghostPos.y, true);
+  ghostPos.y = ghostGroundY + pos.y;
+  ghostVel.copy(vel);
+  ghostYaw = yaw; ghostPitch = pitch; ghostRoll = roll;
+  ghostDelta.x = 0; ghostDelta.z = 0;
+  tvCamYaw = ghostYaw;
   camDistState = -1; // reframe chase cam on the pad
   renderGaragePanel();
   renderer.shadowMap.needsUpdate = true;
@@ -1416,12 +1435,15 @@ function toggleGarage() {
 // TV feed: render the real arena from a chase cam behind the ghost car
 // into the wall screen's texture. Same scene, visibility swapped for
 // the pass (arena+props in, garage+particles out), car mesh moved to
-// the ghost, then everything restored for the main render. Half rate,
-// 512x288 — cheap. Sun/shadow stay where the main view put them, so
+// the ghost, then everything restored for the main render. Every
+// frame at 512x288 — half rate made the feed judder a frame behind
+// the treadmill car. Sun/shadow stay where the main view put them, so
 // the feed may lack shadows far from the pad; fine for a TV.
 function renderTvFeed() {
-  const yawErr = Math.atan2(Math.sin(yaw - tvCamYaw), Math.cos(yaw - tvCamYaw));
-  tvCamYaw += yawErr * 0.08;
+  // Camera locked exactly behind the ghost's nose, no yaw lag: a
+  // lagging chase cam made the field car read at a different drift
+  // angle than the treadmill car even when the state was identical.
+  tvCamYaw = ghostYaw;
   tvCamera.position.set(
     ghostPos.x - Math.sin(tvCamYaw) * 17,
     ghostPos.y + 7,
@@ -1435,6 +1457,8 @@ function renderTvFeed() {
   pPoints.visible = false;
   windLinesObj.visible = false;
   car.position.copy(ghostPos);
+  car.rotation.y = ghostYaw;
+  body.rotation.set(ghostPitch, 0, ghostRoll);
   sky.position.copy(tvCamera.position);
   renderer.setRenderTarget(tvTarget);
   renderer.render(scene, tvCamera);
@@ -1444,6 +1468,8 @@ function renderTvFeed() {
   garageGroup.visible = true;
   pPoints.visible = true;
   car.position.copy(pos);
+  car.rotation.y = yaw;
+  body.rotation.set(pitch, 0, roll);
   sky.position.copy(camera.position);
 }
 
@@ -2554,8 +2580,15 @@ function stepInner(dt: number) {
   const prevRamp = rampHeightAt(pos.x, pos.z);
   pos.addScaledVector(vel, dt);
   // Omni-treadmill: velocity is real, position isn't — the car stays
-  // centered and the pad texture scrolls under it (frame()).
-  if (garage) { pos.x = GARAGE_CENTER.x; pos.z = GARAGE_CENTER.z; }
+  // centered and the pad texture scrolls under it (frame()). The
+  // displacement the pin throws away is exactly what the TV ghost
+  // travels, accumulated per substep so its path matches the
+  // treadmill car's would-be path, not an end-of-frame approximation.
+  if (garage) {
+    ghostDelta.x += pos.x - GARAGE_CENTER.x;
+    ghostDelta.z += pos.z - GARAGE_CENTER.z;
+    pos.x = GARAGE_CENTER.x; pos.z = GARAGE_CENTER.z;
+  }
   // Guardrails: low rails on the elevated road. Grounded only — jump
   // them to leave. Soft wall: clamp the lateral offset, kill the
   // outward velocity, keep the along-road speed so you slide along the
@@ -2730,9 +2763,28 @@ function stepInner(dt: number) {
   } else {
     grounded = false;
   }
+  // Refresh drift angle from the final velocity/yaw: it was computed
+  // at substep start for the curves, but HUD/guides/TV ghost read it
+  // after the step — a stale angle made the field car read ~2° off
+  // the treadmill car while drifting. Next substep recomputes it
+  // before use, so physics is unchanged.
+  {
+    const spEnd = Math.hypot(vel.x, vel.z);
+    const fEnd = vel.x * Math.sin(yaw) + vel.z * Math.cos(yaw);
+    driftAngle = spEnd > 3
+      ? Math.acos(THREE.MathUtils.clamp(fEnd / spEnd, -1, 1)) : 0;
+  }
   const surfNow = surfaceAt(pos.x, pos.z, pos.y);
   onRoad = grounded && surfNow.road;
   if (surfNow.road) { roadS = surfNow.s; roadLat = surfNow.lat; }
+  // Any residual offset later substep logic pushed into pos (landing
+  // depenetration etc.) also belongs to the ghost; re-pin for the
+  // next substep so the treadmill car never leaves the pad center.
+  if (garage) {
+    ghostDelta.x += pos.x - GARAGE_CENTER.x;
+    ghostDelta.z += pos.z - GARAGE_CENTER.z;
+    pos.x = GARAGE_CENTER.x; pos.z = GARAGE_CENTER.z;
+  }
   if (down("KeyT")) reset();
 }
 
@@ -2780,7 +2832,13 @@ const _upAxis = new THREE.Vector3(0, 1, 0);
   onRoad, roadS, roadLat, roadLength, roadTopY,
   garage, garageStation, garageSpeed, garageTarget,
   garageCamPreset, garageCamAz, garageCamEl, garageCamDist, tv: graphics.tv,
-  ghost: { x: ghostPos.x, y: ghostPos.y, z: ghostPos.z },
+  ghost: { x: ghostPos.x, y: ghostPos.y, z: ghostPos.z,
+    vx: ghostVel.x, vy: ghostVel.y, vz: ghostVel.z,
+    yaw: ghostYaw, pitch: ghostPitch, roll: ghostRoll, tvCamYaw,
+    speed: Math.hypot(ghostVel.x, ghostVel.z),
+    driftDeg: (() => { const s = Math.hypot(ghostVel.x, ghostVel.z);
+      return s > 3 ? THREE.MathUtils.radToDeg(Math.acos(THREE.MathUtils.clamp(
+        (ghostVel.x * Math.sin(ghostYaw) + ghostVel.z * Math.cos(ghostYaw)) / s, -1, 1))) : 0; })() },
   garageHold, garageBestHold, garageSpinCum,
   driftDeg: THREE.MathUtils.radToDeg(driftAngle),
 });
@@ -2847,18 +2905,29 @@ function frame() {
     // Treadmill ground scrolls opposite velocity; car never leaves center.
     garagePadTex.offset.x += (vel.x * dt) / TILE;
     garagePadTex.offset.y -= (vel.z * dt) / TILE;
-    // Arena car on the TV: same velocity/yaw/pitch/roll as the
-    // treadmill car, actually translating through the bowl. Height is
-    // real ground (bowl/road, ignoring the garage flat override) plus
-    // however high the treadmill car is jumping. Driving it out of the
-    // bowl entirely restarts it at the entry point.
-    ghostPos.x += vel.x * dt;
-    ghostPos.z += vel.z * dt;
+    // Arena car on the TV: the treadmill car's exact state,
+    // translating through the bowl. Position advances by the exact
+    // per-substep displacement the treadmill pin discarded (not
+    // end-of-frame vel*dt, which led the true path whenever velocity
+    // was rotating mid-frame — i.e. exactly while drifting/spinning).
+    // Velocity/yaw/pitch/roll are copied verbatim. Height is real
+    // ground (bowl/ramps/road, ignoring the garage flat override)
+    // plus however high the treadmill car is jumping; the road-level
+    // reference is the ground itself, so jumping under the tower
+    // doesn't snap the ghost onto a loop above it. Driving it out of
+    // the bowl entirely restarts it at the entry point.
+    ghostPos.x += ghostDelta.x;
+    ghostPos.z += ghostDelta.z;
+    ghostDelta.x = 0; ghostDelta.z = 0;
+    ghostVel.copy(vel);
+    ghostYaw = yaw; ghostPitch = pitch; ghostRoll = roll;
     if (Math.hypot(ghostPos.x, ghostPos.z) > tune.arenaSize + wallRun() + 60) {
       if (garageSaved) ghostPos.set(garageSaved.x, garageSaved.y, garageSaved.z);
       else ghostPos.set(GARAGE_CENTER.x, 0, GARAGE_CENTER.z);
+      ghostGroundY = groundHeight(ghostPos.x, ghostPos.z, ghostPos.y, true);
     }
-    ghostPos.y = groundHeight(ghostPos.x, ghostPos.z, ghostPos.y, true) + pos.y;
+    ghostGroundY = groundHeight(ghostPos.x, ghostPos.z, ghostGroundY, true);
+    ghostPos.y = ghostGroundY + pos.y;
     const dYaw = Math.atan2(Math.sin(yaw - prevYaw), Math.cos(yaw - prevYaw));
     if (garageStation === "spin" && down("ShiftLeft", "ShiftRight"))
       garageSpinCum += Math.abs(dYaw);
@@ -3115,8 +3184,7 @@ function frame() {
       camera.updateProjectionMatrix();
     }
     sky.position.copy(camera.position);
-    tvFrame++;
-    if (graphics.tv && tvFrame % 2 === 0) renderTvFeed();
+    if (graphics.tv) renderTvFeed(); // every frame: feed matches the pad
   }
 
   fpsFrames++; fpsTime += dt;

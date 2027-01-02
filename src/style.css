@@ -58,6 +58,14 @@ body:has(#inspector.hidden) #topbar, body:has(#inspector.hidden) #controls { rig
 #inspector .check-row { display: flex; align-items: center; gap: 6px; margin: 7px 0; cursor: pointer; }
 #inspector .slider-desc { margin: -3px 0 8px; color: #8a90b8; font-size: 11px; line-height: 1.35; }
 
+#debug {
+  position: fixed; bottom: 64px; left: 14px; z-index: 6; pointer-events: none;
+  padding: 8px 10px; color: #b8ffd8; background: rgba(5, 18, 12, .82);
+  border: 1px solid #2a5e44; border-radius: 8px;
+  font: 600 12px/1.55 ui-monospace, monospace; white-space: pre-line;
+}
+#debug.hidden { display: none; }
+
 #garage {
   position: fixed; top: 58px; left: 14px; z-index: 5; max-width: 430px;
   padding: 12px 14px; color: #f2f0ea; background: rgba(13, 15, 26, .92);

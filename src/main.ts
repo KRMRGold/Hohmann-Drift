@@ -455,9 +455,10 @@ renderer.setPixelRatio(graphics.renderScale);
 renderer.setSize(innerWidth, innerHeight);
 renderer.shadowMap.enabled = true;
 renderer.shadowMap.type = THREE.PCFSoftShadowMap;
-// The sun follows the car, which used to re-render the whole shadow map
-// every frame. Now it snaps to a 4-unit grid and the map only re-renders
-// when the snapped center moves (or the arena/car rebuilds).
+// The shadow camera follows the car texel-snapped and the map
+// re-renders every frame (see frame loop): consistent frame cost
+// beats occasional shadow-snap spikes for pacing at high refresh.
+// autoUpdate stays off so the TV feed render doesn't double it.
 renderer.shadowMap.autoUpdate = false;
 renderer.shadowMap.needsUpdate = true;
 document.getElementById("app")!.appendChild(renderer.domElement);
@@ -517,10 +518,10 @@ sun.shadow.bias = -0.0002;
 sun.shadow.normalBias = 0.6; // kills stripe acne on the white tiles/ramps
 scene.add(sun, sun.target);
 // Unit vector pointing from the ground toward the sun.
-const sunDirection = () => {
+const sunDirection = (out = new THREE.Vector3()) => {
   const az = THREE.MathUtils.degToRad(tune.sunAzimuth);
   const el = THREE.MathUtils.degToRad(tune.sunElevation);
-  return new THREE.Vector3(
+  return out.set(
     Math.sin(az) * Math.cos(el), Math.sin(el), -Math.cos(az) * Math.cos(el));
 };
 const _c1 = new THREE.Color(), _c2 = new THREE.Color();
@@ -536,7 +537,6 @@ function updateSky() {
   sun.intensity = 1.4 + 1.2 * t;
   hemi.intensity = 0.75 + 0.4 * t;
   (scene.fog as THREE.Fog).color.copy(skyUniforms.horizon.value);
-  lastSunCx = NaN; // force the frame loop to re-place the light
   renderer.shadowMap.needsUpdate = true;
 }
 
@@ -2114,6 +2114,9 @@ addEventListener("keydown", (e) => {
       !(e.target instanceof HTMLInputElement && e.target.type === "text")) cycleView();
   const typing = e.target instanceof HTMLInputElement && e.target.type === "text";
   if (e.code === "KeyG" && !e.repeat && !typing) toggleGarage();
+  if ((e.code === "F9" || e.code === "Backquote") && !e.repeat && !typing) {
+    e.preventDefault(); toggleDebug();
+  }
   if (garage && !typing) {
     const stations: Record<string, GarageStation> = {
       Digit1: "drift", Digit2: "jump", Digit3: "spin", Digit4: "water",
@@ -3139,10 +3142,34 @@ function stepInner(dt: number) {
 
 // --- loop ----------------------------------------------------------------
 const stats = document.getElementById("stats")!;
-const clock = new THREE.Clock();
 let fpsFrames = 0, fpsTime = 0, fps = 0;
-let lastSunCx = NaN, lastSunCz = NaN;
-let lastStats = "", smokeAcc = 0;
+let lastStats = "", smokeAcc = 0, lastHudMs = 0;
+// Frame-pacing debug overlay (F9 / `): frame ms avg/p95/max, ticks per
+// frame, interpolation alpha, camera distance, draw calls. Jitter at
+// high refresh is a pacing problem, and pacing you can't see is pacing
+// you guess at — this makes Alex's 165 Hz reportable in one glance.
+let debugOn = false, debugAcc = 0, ticksLastFrame = 0, shadowUpdates = 0;
+let lastFrameMs = 0;
+const frameMsRing = new Float32Array(240);
+let frameMsIdx = 0, frameMsCount = 0;
+const debugEl = document.createElement("div");
+debugEl.id = "debug";
+debugEl.className = "hidden";
+document.body.appendChild(debugEl);
+function toggleDebug() {
+  debugOn = !debugOn;
+  debugEl.classList.toggle("hidden", !debugOn);
+}
+function frameMsStats() {
+  const n = Math.min(frameMsCount, frameMsRing.length);
+  if (!n) return { avg: 0, p95: 0, max: 0 };
+  const arr = Array.from(frameMsRing.slice(0, n)).sort((a, b) => a - b);
+  return {
+    avg: arr.reduce((s, v) => s + v, 0) / n,
+    p95: arr[Math.min(n - 1, Math.floor(n * 0.95))],
+    max: arr[n - 1],
+  };
+}
 const camTarget = new THREE.Vector3();
 // Spring chase camera state. An anchor point sits behind the car at the
 // desired distance/height; the camera is a spring chasing that anchor
@@ -3160,6 +3187,19 @@ const camVel = new THREE.Vector3();
 const camAnchor = new THREE.Vector3();
 const camLookOffset = new THREE.Vector3();
 const camLookPoint = new THREE.Vector3();
+// Previous-tick camera state + interpolated render camera, same deal
+// as the car pose: the spring integrates in the physics tick (fixed
+// dt, physics anchor), rendering draws prev->current by alpha. The
+// spring used to integrate per rendered frame with jittery frame dt
+// chasing an interpolated anchor — two clocks beating against each
+// other (120 Hz tick vs 165 Hz display = 15 Hz beat), which read as
+// back-forward jitter even though the car pose itself was even.
+const prevCamPos = new THREE.Vector3(), prevCamLookOffset = new THREE.Vector3();
+let prevCamYaw = 0, prevCamSpeedFrac = 0, prevCamFov = 62, camFov = 62;
+const renderCamPos = new THREE.Vector3(), renderCamLookOffset = new THREE.Vector3();
+let renderCamSpeedFrac = 0, renderCamFov = 62;
+const _sunDir = new THREE.Vector3(), _sunF = new THREE.Vector3();
+const _sunR = new THREE.Vector3(), _sunU = new THREE.Vector3();
 const _off = new THREE.Vector3(), _look = new THREE.Vector3();
 const _qYaw = new THREE.Quaternion(), _qBody = new THREE.Quaternion();
 const _upAxis = new THREE.Vector3(0, 1, 0);
@@ -3221,6 +3261,15 @@ const _upAxis = new THREE.Vector3(0, 1, 0);
     overturned = false; slideLatch = false; grounded = true;
     onRoad = true; roadS = sm.s; roadLat = 0;
   };
+(window as unknown as { __debugState: () => unknown }).__debugState = () => ({
+  fps, frameMs: frameMsStats(), ticksLastFrame, alpha: renderAlpha,
+  physDt: PHYS_DT, camDist: Math.hypot(camera.position.x - renderPos.x,
+    camera.position.z - renderPos.z),
+  calls: renderer.info.render.calls, triangles: renderer.info.render.triangles,
+  shadowUpdates, debugOn,
+});
+(window as unknown as { __setDebug: (on: boolean) => void }).__setDebug =
+  (on) => { if (on !== debugOn) toggleDebug(); };
 (window as unknown as { __view: () => string }).__view = () => graphics.view;
 (window as unknown as { __physSteps: () => number }).__physSteps = () => physSteps;
 // Render-interpolation hooks: interpolated pose + alpha, so headless
@@ -3259,25 +3308,34 @@ const _upAxis = new THREE.Vector3(0, 1, 0);
   return THREE.MathUtils.radToDeg(Math.asin(-d.y)); // degrees looking down
 };
 
-// Fixed-timestep physics: 120 steps/sec of simulated time, however
+// Fixed-timestep physics: 240 steps/sec of simulated time, however
 // fast frames render. Physics used to run once per rendered frame with
 // that frame's dt, so anything that changed frame rate — first person
 // vs chase view, TV feed, a busy scene — slightly changed how the car
 // drove. Now the same inputs over the same simulated time give the
 // same result in every view; rendering just samples the state. Debt
 // beyond 0.1s is dropped (slow-motion under heavy lag, not a spiral).
-const PHYS_DT = 1 / 120;
+// 240, not 120: Alex's display is 165 Hz, and a tick slower than the
+// refresh means some frames draw a pose interpolated toward a tick
+// that hasn't happened yet in display time — the alpha sawtooth beats
+// against the refresh (165 vs 120 = 15 Hz) and reads as back-forward
+// jitter. Tick at/above refresh keeps every frame advancing into
+// fresh simulation. Cost is roughly neutral: step() substeps by
+// distance travelled, so halving dt roughly halves substeps per tick.
+const PHYS_DT = 1 / 240;
 let physAcc = 0, physSteps = 0;
 // Render interpolation (the dragging/shaking fix): physics ticks at a
-// fixed 120 Hz, but displays don't — a 60 Hz frame is ~2 ticks, and
-// rAF jitter makes frames alternate 1 tick / 3 ticks. Drawing the raw
-// physics pose made the car advance in uneven jumps (and the chase
-// camera, anchored to that pose, shook with it) even though the
-// simulation itself was smooth. So keep the previous tick's pose and
-// draw the blend prev->current by the accumulator remainder. Costs
-// up to one tick (8.3 ms) of visual latency, buys even motion at any
-// refresh rate. Physics state (pos/vel/yaw...) is untouched; only
-// the mesh, camera and effects read the render pose.
+// fixed 240 Hz, but displays don't — a 60 Hz frame is ~4 ticks, a
+// 165 Hz frame ~1.45, and rAF jitter makes the tick count per frame
+// alternate. Drawing the raw physics pose made the car advance in
+// uneven jumps even though the simulation itself was smooth. So keep
+// the previous tick's pose and draw the blend prev->current by the
+// accumulator remainder. Costs up to one tick (4.2 ms) of visual
+// latency, buys even motion at any refresh rate. Physics state
+// (pos/vel/yaw...) is untouched; only the mesh, camera and effects
+// read the render pose. The camera spring lives in the tick too and
+// interpolates the same way — frame-domain camera vs tick-domain car
+// was the remaining beat at 165 Hz.
 const prevPos = pos.clone(), prevVel = vel.clone();
 let prevYawS = yaw, prevPitchS = pitch, prevRollS = roll;
 const renderPos = pos.clone(), renderVel = vel.clone();
@@ -3287,6 +3345,8 @@ const _wrapPi = (a: number) => Math.atan2(Math.sin(a), Math.cos(a));
 function snapshotPrevTick() {
   prevPos.copy(pos); prevVel.copy(vel);
   prevYawS = yaw; prevPitchS = pitch; prevRollS = roll;
+  prevCamPos.copy(camPos); prevCamLookOffset.copy(camLookOffset);
+  prevCamYaw = camYaw; prevCamSpeedFrac = camSpeedFrac; prevCamFov = camFov;
   for (const pr of props) {
     pr.prevPos.copy(pr.physPos);
     pr.prevQuat.copy(pr.physQuat);
@@ -3301,6 +3361,10 @@ function computeRenderPose() {
       || Math.abs(_wrapPi(pitch - prevPitchS)) > 0.75
       || Math.abs(_wrapPi(roll - prevRollS)) > 0.75) {
     snapshotPrevTick();
+    // Camera may not have snapped yet (reset from a key event lands
+    // between ticks) — don't smear it across the arena either.
+    prevCamPos.copy(camPos); prevCamLookOffset.copy(camLookOffset);
+    prevCamYaw = camYaw; prevCamSpeedFrac = camSpeedFrac; prevCamFov = camFov;
     renderAlpha = 1;
   }
   renderPos.lerpVectors(prevPos, pos, renderAlpha);
@@ -3308,6 +3372,11 @@ function computeRenderPose() {
   renderYaw = prevYawS + _wrapPi(yaw - prevYawS) * renderAlpha;
   renderPitch = prevPitchS + _wrapPi(pitch - prevPitchS) * renderAlpha;
   renderRoll = prevRollS + _wrapPi(roll - prevRollS) * renderAlpha;
+  renderCamPos.lerpVectors(prevCamPos, camPos, renderAlpha);
+  renderCamLookOffset.lerpVectors(prevCamLookOffset, camLookOffset, renderAlpha);
+  renderCamSpeedFrac = prevCamSpeedFrac
+    + (camSpeedFrac - prevCamSpeedFrac) * renderAlpha;
+  renderCamFov = prevCamFov + (camFov - prevCamFov) * renderAlpha;
   for (const pr of props) {
     if (pr.prevPos.distanceToSquared(pr.physPos) > 16) {
       pr.prevPos.copy(pr.physPos); pr.prevQuat.copy(pr.physQuat);
@@ -3316,9 +3385,116 @@ function computeRenderPose() {
     pr.mesh.quaternion.slerpQuaternions(pr.prevQuat, pr.physQuat, renderAlpha);
   }
 }
-function frame() {
+// Chase-camera spring, stepped in the physics tick with fixed dt and
+// the physics pose as anchor, then interpolated for rendering like
+// the car. It used to integrate per rendered frame: at 165 Hz the
+// frame-domain spring chasing a tick-interpolated anchor beat at
+// |165-120| = 15 Hz — back-forward jitter that wasn't there before
+// interpolation, because before, camera and car shared one clock.
+function stepCamera(dt: number) {
+  const speed = Math.hypot(vel.x, vel.z);
+  const smooth = Math.max(tune.camSmooth, 0.05);
+  const damp = (rate: number) => 1 - Math.exp(-(rate / smooth) * dt);
+  camSpeedFrac += (THREE.MathUtils.clamp(speed / tune.topSpeed, 0, 1) - camSpeedFrac) * damp(0.6);
+  camSpinAmt += (THREE.MathUtils.clamp(Math.abs(yawVel) / 3, 0, 1) - camSpinAmt) * damp(0.6);
+  const desiredDist = Math.max(tune.camMinDist,
+    tune.camDist * curveMul("camDist", camSpeedFrac)
+    + tune.camSpeedZoom * camSpeedFrac
+    + tune.camSpinPull * camSpinAmt);
+  const desiredHeight = tune.camHeight * curveMul("camHeight", camSpeedFrac);
+  const viewFov = garage ? 55 : graphics.view === "cockpit" ? 70
+    : graphics.view === "bumper" ? 68 : graphics.view === "hood" ? 66 : 62;
+  const targetFov = viewFov
+    + (garage ? 0 : tune.fovKick * curveMul("fovKick", camSpeedFrac) * camSpeedFrac);
+  if (camDistState < 0) { // first tick / garage reframe: start at desired
+    camYaw = yaw; camDistState = desiredDist; camHeightState = desiredHeight;
+    camPos.set(pos.x - Math.sin(camYaw) * camDistState, pos.y + camHeightState,
+      pos.z - Math.cos(camYaw) * camDistState);
+    camVel.set(0, 0, 0);
+    camLookOffset.set(0, 0, 0);
+    camFov = targetFov;
+    prevCamPos.copy(camPos); prevCamLookOffset.copy(camLookOffset);
+    prevCamYaw = camYaw; prevCamSpeedFrac = camSpeedFrac; prevCamFov = camFov;
+  }
+  // Anchor heading follows the car with lag, so in a spin the anchor
+  // (and camera) stay put while the car rotates inside the frame.
+  // Garage too: behind the CAR, not behind the velocity.
+  const yawErr = Math.atan2(Math.sin(yaw - camYaw), Math.cos(yaw - camYaw));
+  camYaw += yawErr * damp(garage ? 9 : 3.6);
+  camDistState += (desiredDist - camDistState) * damp(0.45);
+  camHeightState += (desiredHeight - camHeightState) * damp(0.9);
+  camAnchor.set(
+    pos.x - Math.sin(camYaw) * camDistState,
+    pos.y + camHeightState,
+    pos.z - Math.cos(camYaw) * camDistState,
+  );
+  // Teleport (T reset): snap instead of springing across the lot.
+  if (camPos.distanceTo(camAnchor) > camDistState * 3) {
+    camPos.copy(camAnchor); camVel.set(0, 0, 0); camYaw = yaw;
+    prevCamPos.copy(camPos); prevCamYaw = camYaw;
+  }
+  // Critically-damped spring by default, damping against velocity
+  // relative to the anchor (which moves with the car) — damping
+  // against world velocity leaves a steady-state trail that grows
+  // with speed, i.e. the camera pulling back on every acceleration.
+  // Garage anchor doesn't translate, so its velocity is zero there.
+  const k = tune.camSpring / smooth;
+  const c = 2 * Math.sqrt(k) * tune.camDamping;
+  const anchorVx = garage ? 0 : vel.x;
+  const anchorVy = garage ? 0 : vel.y;
+  const anchorVz = garage ? 0 : vel.z;
+  const sub = Math.max(1, Math.ceil(dt * 480)), sdt = dt / sub;
+  for (let i = 0; i < sub; i++) {
+    camVel.x += (k * (camAnchor.x - camPos.x) - c * (camVel.x - anchorVx)) * sdt;
+    camVel.y += (k * (camAnchor.y - camPos.y) - c * (camVel.y - anchorVy)) * sdt;
+    camVel.z += (k * (camAnchor.z - camPos.z) - c * (camVel.z - anchorVz)) * sdt;
+    camPos.addScaledVector(camVel, sdt);
+  }
+  // Distance band: radial clamp around the slow desired distance, so
+  // throttle/brake/steering can't pump the camera in and out. Kill
+  // the radial spring velocity the clamp overrules, or the spring
+  // buzzes against the band edge.
+  const dx = camPos.x - pos.x, dz = camPos.z - pos.z;
+  const horiz = Math.hypot(dx, dz);
+  const banded = THREE.MathUtils.clamp(horiz, Math.max(2, camDistState - 1.25), camDistState + 1.25);
+  if (horiz > 0.001 && banded !== horiz) {
+    camPos.x = pos.x + (dx / horiz) * banded;
+    camPos.z = pos.z + (dz / horiz) * banded;
+    const nx = dx / horiz, nz = dz / horiz;
+    const radial = (camVel.x - anchorVx) * nx + (camVel.z - anchorVz) * nz;
+    if ((banded < horiz && radial > 0) || (banded > horiz && radial < 0)) {
+      camVel.x -= radial * nx;
+      camVel.z -= radial * nz;
+    }
+  }
+  const camFloorY = groundHeight(camPos.x, camPos.z, pos.y) + 1.1;
+  if (camPos.y < camFloorY) { // never under the bowl
+    camPos.y = camFloorY;
+    if (camVel.y < anchorVy) camVel.y = anchorVy;
+  }
+  // Velocity lookahead offset, smoothed as an OFFSET only (lerping a
+  // world aim point trails it behind the car in turns). None on the
+  // treadmill: the car isn't going anywhere.
+  tmp.copy(vel).multiplyScalar(garage ? 0 : tune.camLookahead);
+  tmp.y = 0;
+  if (tmp.length() > 3.5) tmp.setLength(3.5);
+  camLookOffset.lerp(tmp, damp(6));
+  camFov += (targetFov - camFov) * damp(garage ? 3 : 1.2);
+}
+function frame(nowMs: number = performance.now()) {
   requestAnimationFrame(frame);
-  const frameDt = clock.getDelta();
+  // Frame dt from the rAF timestamp (the vsync/presentation time),
+  // not performance.now() inside the callback: callback execution
+  // jitter added straight into alpha, and at 165 Hz 1 ms of callback
+  // jitter is 16% of a frame — visible as uneven advance even with a
+  // perfect display cadence.
+  const frameDt = lastFrameMs > 0 ? Math.max(0, (nowMs - lastFrameMs) / 1000) : 1 / 60;
+  lastFrameMs = nowMs;
+  frameMsRing[frameMsIdx] = frameDt * 1000;
+  frameMsIdx = (frameMsIdx + 1) % frameMsRing.length;
+  frameMsCount++;
+  const hudDue = nowMs - lastHudMs >= 66; // DOM text at ~15 Hz, not per frame
+  if (hudDue) lastHudMs = nowMs;
   const dt = Math.min(frameDt, 1 / 30); // visual smoothing / readouts
   const prevYaw = yaw, prevPitch = pitch, prevRoll = roll;
   const wasGroundedFrame = grounded, prevAirTime = airTime;
@@ -3329,6 +3505,7 @@ function frame() {
     pr.mesh.position.copy(pr.physPos);
     pr.mesh.quaternion.copy(pr.physQuat);
   }
+  ticksLastFrame = 0;
   while (physAcc >= PHYS_DT) {
     snapshotPrevTick();
     step(PHYS_DT);
@@ -3337,8 +3514,10 @@ function frame() {
       pr.physPos.copy(pr.mesh.position);
       pr.physQuat.copy(pr.mesh.quaternion);
     }
+    stepCamera(PHYS_DT);
     physAcc -= PHYS_DT;
     physSteps++;
+    ticksLastFrame++;
   }
   computeRenderPose();
   if (garage) {
@@ -3412,7 +3591,7 @@ function frame() {
       : `speed ${Math.round(spd * conv)} ${unit} · skip needs ${Math.round(tune.waterSkip * conv)} ${unit}\n` +
         `${skipping ? "skipping!" : spd < tune.waterSkip ? "sinking — W to speed up past the line" : "planing…"}\n` +
         `held speed ${held} (W/S crosses the threshold)`;
-    if (readout !== garageReadout.textContent) garageReadout.textContent = readout;
+    if (hudDue && readout !== garageReadout.textContent) garageReadout.textContent = readout;
   }
   // Tire smoke off the rear wheels while drifting (rate by drift angle).
   if (grounded && !overturned && tune.smoke > 0) {
@@ -3452,137 +3631,29 @@ function frame() {
   if (steeringWheel) steeringWheel.rotation.z +=
     (-steerInput * 1.9 - steeringWheel.rotation.z) * Math.min(1, dt * 10);
 
-  // Spring chase cam: anchor behind the car, camera springs after it.
+  // Chase camera: spring state stepped in the tick (stepCamera),
+  // drawn interpolated prev->current by the same alpha as the car, so
+  // camera and car share one clock at any refresh rate.
   const speed = Math.hypot(renderVel.x, renderVel.z);
-  const smooth = Math.max(tune.camSmooth, 0.05);
-  const damp = (rate: number) => 1 - Math.exp(-(rate / smooth) * dt);
-  camSpeedFrac += (THREE.MathUtils.clamp(speed / tune.topSpeed, 0, 1) - camSpeedFrac) * damp(0.6);
-  camSpinAmt += (THREE.MathUtils.clamp(Math.abs(yawVel) / 3, 0, 1) - camSpinAmt) * damp(0.6);
-  const desiredDist = Math.max(tune.camMinDist,
-    tune.camDist * curveMul("camDist", camSpeedFrac)
-    + tune.camSpeedZoom * camSpeedFrac
-    + tune.camSpinPull * camSpinAmt);
-  const desiredHeight = tune.camHeight * curveMul("camHeight", camSpeedFrac);
-  if (camDistState < 0) { // first frame: start exactly at desired
-    camYaw = renderYaw; camDistState = desiredDist; camHeightState = desiredHeight;
-    camPos.set(renderPos.x - Math.sin(camYaw) * camDistState, renderPos.y + camHeightState,
-      renderPos.z - Math.cos(camYaw) * camDistState);
-    camVel.set(0, 0, 0);
-    camLookOffset.set(0, 0, 0);
-  }
-  // Anchor heading follows the car with lag, so in a spin the anchor (and
-  // camera) stay put while the car rotates inside the frame. Garage too:
-  // behind the CAR, not behind the velocity — following velocity put the
-  // camera off to the side at exactly the drift angles the pad tests.
-  // The guide lines still mark velocity ± target, so nose-on-guide reads
-  // as the drift angle from behind the car.
-  const camHeading = renderYaw;
-  const yawErr = Math.atan2(Math.sin(camHeading - camYaw), Math.cos(camHeading - camYaw));
-  // Garage: follow yaw tightly so the camera stays on the car's tail
-  // while a drift builds — the bowl's lazy lag reads as "not behind the
-  // car" on a pad where the car never translates.
-  camYaw += yawErr * damp(garage ? 9 : 3.6);
-  camDistState += (desiredDist - camDistState) * damp(0.45);
-  camHeightState += (desiredHeight - camHeightState) * damp(0.9);
-  camAnchor.set(
-    renderPos.x - Math.sin(camYaw) * camDistState,
-    renderPos.y + camHeightState,
-    renderPos.z - Math.cos(camYaw) * camDistState,
-  );
-  // Teleport (T reset): snap instead of springing across the lot.
-  if (camPos.distanceTo(camAnchor) > camDistState * 3) {
-    camPos.copy(camAnchor); camVel.set(0, 0, 0); camYaw = renderYaw;
-  }
-  // Critically-damped spring by default: accel = k*(anchor-pos) - c*vel
-  // with c = 2*sqrt(k)*damping. Damping is against velocity relative to
-  // the anchor (which moves with the car) — damping against world velocity
-  // leaves a steady-state trail that grows with speed, i.e. the camera
-  // pulling back on every acceleration. Relative damping: no trail at
-  // constant speed, lag only when the anchor actually swings in a turn.
-  // Smoothing slider softens the spring too. Substep so a stiff spring
-  // stays stable at low frame rates.
-  const k = tune.camSpring / smooth;
-  const c = 2 * Math.sqrt(k) * tune.camDamping;
-  // Anchor velocity for the relative damping: the anchor rides with the
-  // car in the bowl, but on the garage treadmill the car is pinned and
-  // the anchor doesn't move — damping against the car's (virtual)
-  // velocity there shoved the camera sideways off the car's tail.
-  const anchorVx = garage ? 0 : renderVel.x;
-  const anchorVy = garage ? 0 : renderVel.y;
-  const anchorVz = garage ? 0 : renderVel.z;
-  // Substep at a fixed max rate, not a fixed count: 4 substeps of a
-  // jittery frame dt made the spring itself integrate unevenly.
-  const sub = Math.max(1, Math.ceil(dt * 240)), sdt = dt / sub;
-  for (let i = 0; i < sub; i++) {
-    camVel.x += (k * (camAnchor.x - camPos.x) - c * (camVel.x - anchorVx)) * sdt;
-    camVel.y += (k * (camAnchor.y - camPos.y) - c * (camVel.y - anchorVy)) * sdt;
-    camVel.z += (k * (camAnchor.z - camPos.z) - c * (camVel.z - anchorVz)) * sdt;
-    camPos.addScaledVector(camVel, sdt);
-  }
-  // Distance band: radial clamp around the slow desired distance. Generous
-  // (±1.25) so the spring still shapes turns, tight enough that throttle,
-  // brake and steering can't pump the camera in and out.
-  const dx = camPos.x - renderPos.x, dz = camPos.z - renderPos.z;
-  const horiz = Math.hypot(dx, dz);
-  const banded = THREE.MathUtils.clamp(horiz, Math.max(2, camDistState - 1.25), camDistState + 1.25);
-  if (horiz > 0.001 && banded !== horiz) {
-    camPos.x = renderPos.x + (dx / horiz) * banded;
-    camPos.z = renderPos.z + (dz / horiz) * banded;
-    // Kill the radial spring velocity the clamp just overruled, or
-    // the spring keeps pushing into the band edge and the camera
-    // buzzes against it frame to frame.
-    const nx = dx / horiz, nz = dz / horiz;
-    const radial = (camVel.x - anchorVx) * nx + (camVel.z - anchorVz) * nz;
-    if ((banded < horiz && radial > 0) || (banded > horiz && radial < 0)) {
-      camVel.x -= radial * nx;
-      camVel.z -= radial * nz;
-    }
-  }
-  const camFloorY = groundHeight(camPos.x, camPos.z, renderPos.y) + 1.1;
-  if (camPos.y < camFloorY) { // never under the bowl
-    camPos.y = camFloorY;
-    if (camVel.y < anchorVy) camVel.y = anchorVy;
-  }
-  camera.position.copy(camPos);
-  // Aim at the car itself, not the ground ahead of it. Velocity
-  // lookahead only nudges the
-  // aim a little along where the car is going — capped tight at 3.5 so
-  // at speed the car stays near frame center instead of dropping low
-  // while the camera stares at empty ground in front of it. Horizon
-  // stays level — up is always world up, however the car rolls/flips.
-  // No velocity lookahead on the treadmill: the car isn't going anywhere,
-  // so the offset would just aim the camera off the car's nose in a drift.
-  tmp.copy(renderVel).multiplyScalar(garage ? 0 : tune.camLookahead);
-  tmp.y = 0;
-  if (tmp.length() > 3.5) tmp.setLength(3.5);
-  // Smooth only the lookahead OFFSET, never the world-space aim point:
-  // lerping the aim point itself trails it velocity/rate behind the car
-  // (~15 units at speed), so in a turn the camera stared at where the
-  // car had been and the car drove out of frame. Offset smoothing is
-  // the same relative-damping trick the spring uses — no trail.
-  camLookOffset.lerp(tmp, damp(6));
-  camTarget.set(renderPos.x + camLookOffset.x, renderPos.y, renderPos.z + camLookOffset.z);
-  // Pitch lock: the camera must not tilt down (or up) just because the
-  // car started moving. Spring lag, lookahead and the distance band all
-  // move the aim point around, and aiming straight at it turned that
-  // into pitch change on every accel. So the final look point keeps the
-  // aim's x/z (car stays centered) but its height is derived from one
-  // fixed pitch angle — the Camera pitch slider (degrees down, default
-  // 17), shaped by its curve vs speed (flat 1x = constant). Pitch is
-  // identical stopped, cruising, braking and spinning unless Alex
-  // bends that curve on purpose.
+  camera.position.copy(renderCamPos);
+  // Aim at the car itself (+ smoothed lookahead offset from the tick).
+  // Pitch lock: final look point keeps the aim x/z (car centered) but
+  // its height derives from the Camera pitch slider angle, so pitch
+  // never tilts just because the car started moving.
+  camTarget.set(renderPos.x + renderCamLookOffset.x, renderPos.y,
+    renderPos.z + renderCamLookOffset.z);
   const pitchAngle = THREE.MathUtils.degToRad(
-    tune.camPitch * curveMul("camPitch", camSpeedFrac));
+    tune.camPitch * curveMul("camPitch", renderCamSpeedFrac));
   camLookPoint.copy(camTarget);
   const lookHoriz = Math.hypot(camLookPoint.x - camera.position.x,
     camLookPoint.z - camera.position.z);
   camLookPoint.y = camera.position.y - Math.tan(pitchAngle) * lookHoriz;
   camera.up.set(0, 1, 0);
   camera.lookAt(camLookPoint);
-  const viewFov = graphics.view === "cockpit" ? 70 : graphics.view === "bumper" ? 68
-    : graphics.view === "hood" ? 66 : 62;
-  const targetFov = viewFov + tune.fovKick * curveMul("fovKick", camSpeedFrac) * camSpeedFrac;
-  if (Math.abs(camera.fov - targetFov) > 0.05) { camera.fov += (targetFov - camera.fov) * damp(1.2); camera.updateProjectionMatrix(); }
+  if (Math.abs(camera.fov - renderCamFov) > 0.01) {
+    camera.fov = renderCamFov;
+    camera.updateProjectionMatrix();
+  }
   // In-car views (hood / cockpit / bumper): bolted to the car, so they
   // pitch and roll with it — barrel roll from the driver's seat included.
   // The chase spring above keeps running underneath, so switching back
@@ -3621,18 +3692,29 @@ function frame() {
     camera.up.set(0, 1, 0).applyQuaternion(carQuat);
     camera.lookAt(tmp.copy(renderPos).add(_look.applyQuaternion(carQuat)));
   }
-  // Sun snaps to a 4-unit grid around the car; shadow map re-renders only
-  // when the snapped center actually moves (see shadowMap.autoUpdate).
-  // Sun light rides the azimuth/elevation sliders, snapped to a 4-unit
-  // grid around the car; shadow map re-renders only when the snapped
-  // center moves or the sun itself was dragged (updateSky flags it).
-  const sunCx = Math.round(renderPos.x / 4) * 4, sunCz = Math.round(renderPos.z / 4) * 4;
-  if (sunCx !== lastSunCx || sunCz !== lastSunCz) {
-    lastSunCx = sunCx; lastSunCz = sunCz;
-    const sd = sunDirection();
-    sun.position.set(sunCx + sd.x * 180, Math.max(18, sd.y * 180), sunCz + sd.z * 180);
-    sun.target.position.set(sunCx, 0, sunCz);
+  // Shadow camera follows the car, texel-snapped in light space, and
+  // the map re-renders every frame. It used to snap to a 4-unit world
+  // grid and re-render only on snap: at driving speed that's a heavier
+  // frame every 4 units (a pacing spike ~10x/sec, right at the edge
+  // of a 165 Hz budget = dropped frames = judder) plus shadow edges
+  // crawling sub-texel at each snap. Every-frame update makes frame
+  // cost consistent; texel snapping (target moves in whole shadow
+  // texels along the light's right/up axes) keeps shadow edges stable
+  // in the world while the camera follows.
+  if (graphics.shadows) {
+    sunDirection(_sunDir);
+    _sunF.copy(_sunDir).negate();
+    _sunR.crossVectors(_sunF, _upAxis).normalize();
+    _sunU.crossVectors(_sunR, _sunF);
+    const texel = (sun.shadow.camera.right - sun.shadow.camera.left)
+      / sun.shadow.mapSize.x;
+    const pr = renderPos.dot(_sunR), pu = renderPos.dot(_sunU);
+    sun.target.position.copy(renderPos)
+      .addScaledVector(_sunR, Math.round(pr / texel) * texel - pr)
+      .addScaledVector(_sunU, Math.round(pu / texel) * texel - pu);
+    sun.position.copy(sun.target.position).addScaledVector(_sunDir, 180);
     renderer.shadowMap.needsUpdate = true;
+    shadowUpdates++;
   }
   sky.position.copy(camera.position); // dome centered on the viewer
   if (garage) {
@@ -3648,27 +3730,42 @@ function frame() {
       GARAGE_CENTER.z + Math.cos(garageCamAz) * ce * garageCamDist);
     camera.up.set(0, 1, 0);
     camera.lookAt(GARAGE_CENTER.x, 2.4, GARAGE_CENTER.z);
-    if (Math.abs(camera.fov - 55) > 0.05) {
-      camera.fov += (55 - camera.fov) * damp(3);
-      camera.updateProjectionMatrix();
-    }
+    // FOV 55 comes from the tick camera state (garage target), already
+    // applied above via renderCamFov.
     sky.position.copy(camera.position);
     if (graphics.tv) renderTvFeed(); // every frame: feed matches the pad
   }
 
   fpsFrames++; fpsTime += frameDt; // real frame time: capped dt reported ~30fps even at 700ms frames
   if (fpsTime >= 0.5) { fps = Math.round(fpsFrames / fpsTime); fpsFrames = 0; fpsTime = 0; }
-  // DOM writes only when the text actually changes — writing textContent
-  // every frame forces style/layout work for nothing.
-  const sliding = grounded && !overturned && (slideLatch ||
-    slopeAuthority(slopeAngle(groundNormal(renderPos.x, renderPos.z, renderPos.y))) < 0.5);
-  const waterText = skipping && inPond(renderPos.x, renderPos.z) ? " · skipping!"
-    : sinkAmt > 0.4 ? " · sunk — too slow to skip, crawl out or T" : "";
-  const statsText = `${fps} fps · ${garage ? `garage ${garageCamPreset} cam (drag/C)` : `${graphics.view} cam (C)`}${garage ? ` · GARAGE ${garageStation} (G exit)` : ""} · drift ${Math.round(THREE.MathUtils.radToDeg(driftAngle))}°${grounded ? "" : " · air"}${onRoad ? " · road" : ""}${waterText}${sliding ? " · sliding — too steep to drive" : ""}${overturned ? " · overturned — R to flip" : ""}`;
-  if (statsText !== lastStats) { lastStats = statsText; stats.textContent = statsText; }
-  const speedShown = Math.round(speed * (graphics.unit === "mph" ? 2.23694 : 3.6));
-  if (speedShown !== lastSpeed) { lastSpeed = speedShown; speedEl.textContent = String(speedShown); }
+  // HUD DOM at ~15 Hz and only when the text changes: at 165 Hz,
+  // per-frame textContent writes (speed/drift integers change most
+  // frames while driving) force style/layout/paint work in the same
+  // budget the frame needs to present on time.
+  if (hudDue) {
+    const sliding = grounded && !overturned && (slideLatch ||
+      slopeAuthority(slopeAngle(groundNormal(renderPos.x, renderPos.z, renderPos.y))) < 0.5);
+    const waterText = skipping && inPond(renderPos.x, renderPos.z) ? " · skipping!"
+      : sinkAmt > 0.4 ? " · sunk — too slow to skip, crawl out or T" : "";
+    const statsText = `${fps} fps · ${garage ? `garage ${garageCamPreset} cam (drag/C)` : `${graphics.view} cam (C)`}${garage ? ` · GARAGE ${garageStation} (G exit)` : ""} · drift ${Math.round(THREE.MathUtils.radToDeg(driftAngle))}°${grounded ? "" : " · air"}${onRoad ? " · road" : ""}${waterText}${sliding ? " · sliding — too steep to drive" : ""}${overturned ? " · overturned — R to flip" : ""}`;
+    if (statsText !== lastStats) { lastStats = statsText; stats.textContent = statsText; }
+    const speedShown = Math.round(speed * (graphics.unit === "mph" ? 2.23694 : 3.6));
+    if (speedShown !== lastSpeed) { lastSpeed = speedShown; speedEl.textContent = String(speedShown); }
+  }
   renderer.render(scene, camera);
+  if (debugOn) {
+    debugAcc += frameDt;
+    if (debugAcc >= 0.25) {
+      debugAcc = 0;
+      const fm = frameMsStats();
+      debugEl.textContent =
+        `${fps} fps · frame ${fm.avg.toFixed(2)}ms avg · p95 ${fm.p95.toFixed(2)} · max ${fm.max.toFixed(2)}\n` +
+        `tick ${Math.round(1 / PHYS_DT)} Hz · ${ticksLastFrame} ticks/frame · alpha ${renderAlpha.toFixed(2)}\n` +
+        `cam dist ${Math.hypot(camera.position.x - renderPos.x, camera.position.z - renderPos.z).toFixed(2)} · ` +
+        `calls ${renderer.info.render.calls} · tris ${renderer.info.render.triangles}\n` +
+        `shadow updates ${shadowUpdates} · F9 debug off`;
+    }
+  }
 }
 camera.position.set(0, 5, -24);
 updateSky();

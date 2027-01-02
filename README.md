@@ -19,6 +19,7 @@ Right now it's a movement prototype in a big white-tiled bowl: quarter-pipe wall
 - **U** — mph / km/h (or click the speedometer)
 - **G** — garage: omni-treadmill test pad. Car stays centered, ground scrolls, sliders stay live. Stations 1–4: Drift (constant speed held for you, target angle + hold timer), Jump / flip, Spin, Water skip. The camera watches from a fixed orbit (drag to swing it, C picks 3/4 / Side / Front / Back), and the TV wall shows the same car driving the real arena, like the treadmill is controlling it in some weird VR rig. G again puts you back where you were
 - **Tab** — hide the sliders
+- **F9** — debug overlay (frame times, tick rate, draw calls) for reporting jitter/FPS stuff
 
 ## Tuning
 

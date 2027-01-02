@@ -34,6 +34,7 @@ One doc for design, architecture, and workflow, so sessions stay consistent. Kee
 
 ## Workflow
 
+- **Fast lane for tuning and fixes; MetaModules for big systems.** Slider tweaks, handback defaults, and bug fixes go straight through the tweak → ship → Alex feels it loop — no ceremony. For a big new system (trials, hovercars, track editor, multiplayer if ever), use the MetaModules adapter and write a milestone spec first, with acceptance criteria as garage-station-style tests. Workflow: https://github.com/KRMRGold/MetaModules/blob/main/workflows/Development-State-Machine-Workflow.md
 - Direct commits to `main`, no PRs. Every push to main auto-deploys GitHub Pages: https://krmrgold.github.io/Hohmann-Drift/
 - Bump the version in `package.json` every push. Update README controls/features in the same push when they change — docs drift is a recurring miss.
 - Verify before calling it done: `npm run build` clean, then drive it headless (real key events) and screenshot the actual game. Test at Alex's handed-back settings, especially maxed ones — bugs hide there, not at defaults. Say plainly what still needs Alex's hands/eyes.

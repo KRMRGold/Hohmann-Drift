@@ -1,7 +1,7 @@
 import * as THREE from "three";
 import "./style.css";
 
-// hohmanndrift v0.13.0 — movement prototype + garage test mode (G).
+// hohmanndrift v0.13.1 — movement prototype + garage test mode (G).
 // The whole point: drift into a turn and keep going, into a spin, out the
 // other side still moving. Velocity, facing, grip and rotation are separate
 // dials on purpose — real tire physics fights that move, so we fake it.
@@ -2767,11 +2767,17 @@ function frame() {
     camLookOffset.set(0, 0, 0);
   }
   // Anchor heading follows the car with lag, so in a spin the anchor (and
-  // camera) stay put while the car rotates inside the frame.
-  const camHeading = garage && garageStation !== "jump" && speed > 3
-    ? Math.atan2(vel.x, vel.z) : yaw;
+  // camera) stay put while the car rotates inside the frame. Garage too:
+  // behind the CAR, not behind the velocity — following velocity put the
+  // camera off to the side at exactly the drift angles the pad tests.
+  // The guide lines still mark velocity ± target, so nose-on-guide reads
+  // as the drift angle from behind the car.
+  const camHeading = yaw;
   const yawErr = Math.atan2(Math.sin(camHeading - camYaw), Math.cos(camHeading - camYaw));
-  camYaw += yawErr * damp(3.6);
+  // Garage: follow yaw tightly so the camera stays on the car's tail
+  // while a drift builds — the bowl's lazy lag reads as "not behind the
+  // car" on a pad where the car never translates.
+  camYaw += yawErr * damp(garage ? 9 : 3.6);
   camDistState += (desiredDist - camDistState) * damp(0.45);
   camHeightState += (desiredHeight - camHeightState) * damp(0.9);
   camAnchor.set(
@@ -2793,11 +2799,18 @@ function frame() {
   // stays stable at low frame rates.
   const k = tune.camSpring / smooth;
   const c = 2 * Math.sqrt(k) * tune.camDamping;
+  // Anchor velocity for the relative damping: the anchor rides with the
+  // car in the bowl, but on the garage treadmill the car is pinned and
+  // the anchor doesn't move — damping against the car's (virtual)
+  // velocity there shoved the camera sideways off the car's tail.
+  const anchorVx = garage ? 0 : vel.x;
+  const anchorVy = garage ? 0 : vel.y;
+  const anchorVz = garage ? 0 : vel.z;
   const sub = 4, sdt = dt / sub;
   for (let i = 0; i < sub; i++) {
-    camVel.x += (k * (camAnchor.x - camPos.x) - c * (camVel.x - vel.x)) * sdt;
-    camVel.y += (k * (camAnchor.y - camPos.y) - c * (camVel.y - vel.y)) * sdt;
-    camVel.z += (k * (camAnchor.z - camPos.z) - c * (camVel.z - vel.z)) * sdt;
+    camVel.x += (k * (camAnchor.x - camPos.x) - c * (camVel.x - anchorVx)) * sdt;
+    camVel.y += (k * (camAnchor.y - camPos.y) - c * (camVel.y - anchorVy)) * sdt;
+    camVel.z += (k * (camAnchor.z - camPos.z) - c * (camVel.z - anchorVz)) * sdt;
     camPos.addScaledVector(camVel, sdt);
   }
   // Distance band: radial clamp around the slow desired distance. Generous
@@ -2818,7 +2831,9 @@ function frame() {
   // at speed the car stays near frame center instead of dropping low
   // while the camera stares at empty ground in front of it. Horizon
   // stays level — up is always world up, however the car rolls/flips.
-  tmp.copy(vel).multiplyScalar(tune.camLookahead);
+  // No velocity lookahead on the treadmill: the car isn't going anywhere,
+  // so the offset would just aim the camera off the car's nose in a drift.
+  tmp.copy(vel).multiplyScalar(garage ? 0 : tune.camLookahead);
   tmp.y = 0;
   if (tmp.length() > 3.5) tmp.setLength(3.5);
   // Smooth only the lookahead OFFSET, never the world-space aim point:

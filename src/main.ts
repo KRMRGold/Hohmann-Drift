@@ -1,7 +1,7 @@
 import * as THREE from "three";
 import "./style.css";
 
-// hohmanndrift v0.15.0 — movement prototype + garage test mode (G):
+// hohmanndrift v0.16.0 — movement prototype + garage test mode (G):
 // detached observer camera watching the treadmill, TV wall showing the
 // same car driving the real arena (weird-VR rig).
 // The whole point: drift into a turn and keep going, into a spin, out the
@@ -10,7 +10,8 @@ import "./style.css";
 
 type Tuning = {
   engine: number; accel: number; topSpeed: number; grip: number; driftGrip: number;
-  steer: number; driftTurn: number; spin: number; jump: number;
+  steer: number; driftTurn: number; spin: number;
+  driftAngleControl: number; driftSustain: number; jump: number;
   airSpin: number; airTurn: number; airLevel: number; landingForgive: number; weight: number; camDist: number; camHeight: number; fovKick: number;
   camSpeedZoom: number; camMinDist: number; camSpinPull: number; camSmooth: number;
   camSpring: number; camDamping: number; camLookahead: number; camPitch: number;
@@ -35,7 +36,10 @@ const CAM = {
 // own sliders + curves in localStorage; ↺ and Reset all return to that.
 const DEFAULTS: Tuning = {
   engine: 73, accel: 1, topSpeed: 120, grip: 2.5, driftGrip: 0.2,
-  steer: 2.05, driftTurn: 3.5, spin: 3.2, jump: 16,
+  steer: 2.05, driftTurn: 3.5, spin: 3.2,
+  // Angle-control drift: once sideways A/D sets the angle, throttle
+  // sustains it. Both 1 = the model as designed; angle control 0 = old.
+  driftAngleControl: 1, driftSustain: 1, jump: 16,
   airSpin: 8.5, airTurn: 1, airLevel: 3, landingForgive: 2, weight: 4, camDist: 8.5, camHeight: 4.2, fovKick: 0,
   ...CAM,
   nose: 2.6, bodyLength: 4.95, bodyWidth: 3.55, bodyHeight: 2,
@@ -276,8 +280,10 @@ const SLIDERS: SliderDef[] = [
   ["grip", "Grip", 1, 16, 0.1, "How hard tires hold the road normally."],
   ["driftGrip", "Grip while drifting", 0, 5, 0.1, "Tire hold while Shift-drifting. Low = slidey."],
   ["steer", "Steering", 0.5, 3.5, 0.05, "How sharply it turns. In the air, A/D alone turns gently at this rate."],
-  ["driftTurn", "Drift rotation", 0.5, 5, 0.05, "How fast the car rotates in a drift — and Shift+A/D in the air."],
-  ["spin", "Spin continuation", 0, 5, 0.05, "Extra rotation past sideways — the full spin, ground or Shift+A/D in the air."],
+  ["driftTurn", "Drift rotation", 0.5, 5, 0.05, "How fast the car rotates starting a drift — and Shift+A/D in the air. Once sideways, Drift angle control takes over."],
+  ["spin", "Spin continuation", 0, 5, 0.05, "Extra rotation past sideways — keep steering into a big drift and it breaks through into the full spin."],
+  ["driftAngleControl", "Drift angle control", 0, 2.5, 0.05, "While drifting, A/D controls the angle: steer into the slide to add angle, counter-steer to hold it and widen the line (keep countering to straighten). 0 = old model, steering just rotates."],
+  ["driftSustain", "Drift sustain (throttle)", 0, 2.5, 0.05, "Holding W feeds the drift angle so it keeps sliding. Lift off and grip catches, straightening the car. 0 = throttle does neither."],
   ["jump", "Jump", 3, 20, 0.25, "How hard Space launches you up."],
   ["airSpin", "Air roll / flip speed", 1, 10, 0.1, "How fast Q/E roll and R/F flip you in the air. Turning flat is A/D, below."],
   ["airTurn", "Air turn spin (Shift+A/D)", 0, 3, 0.05, "Multiplier on Shift+A/D flat spin in the air. 1 = as fast as the ground drift-spin. A/D alone is gentle steering. 0 = no air spin."],
@@ -2522,7 +2528,7 @@ function refreshSliders() {
   inspector.append(copyBtn, dlBtn);
   const note = document.createElement("p");
   note.className = "note";
-  note.textContent = "Tab hides this. Make default saves the current sliders + curves as the thing ↺ and Reset all come back to. Setups are named saves of the whole feel. ∿ opens a curve — y multiplies the slider, flat 1× = no change. The move to test: get speed, hold Shift + steer, and don't let go — the drift should keep rotating into a full spin and catch facing the new way.";
+  note.textContent = "Tab hides this. Make default saves the current sliders + curves as the thing ↺ and Reset all come back to. Setups are named saves of the whole feel. ∿ opens a curve — y multiplies the slider, flat 1× = no change. The move to test: get speed, Shift + steer into a drift, then counter-steer to hold the angle with W feeding it — lift to straighten, or keep steering in past sideways for the full spin.";
   inspector.append(note);
   refreshSliders();
   renderCarPickers();
@@ -2532,6 +2538,11 @@ function refreshSliders() {
 const fwd = new THREE.Vector3(), right = new THREE.Vector3(), tmp = new THREE.Vector3();
 const _groundN = new THREE.Vector3();
 let driftAngle = 0;
+// Velocity heading + its smoothed rate: angle-control drift holds the
+// gap between where the car travels and where the nose points, so it
+// needs to know how fast the travel direction itself is rotating.
+let prevVelHeading: number | null = null;
+let velHeadingRate = 0;
 
 function step(dt: number) {
   const speedNow = Math.hypot(vel.x, vel.y, vel.z);
@@ -2549,6 +2560,18 @@ function stepInner(dt: number) {
   const fSpeed = vel.dot(fwd), rSpeed = vel.dot(right);
   const speed = Math.hypot(vel.x, vel.z);
   driftAngle = speed > 3 ? Math.acos(THREE.MathUtils.clamp(fSpeed / speed, -1, 1)) : 0;
+  // Signed drift: travel heading minus nose heading. Negative = nose
+  // left of travel (an A drift), positive = nose right (a D drift).
+  const wrapPi = (a: number) => Math.atan2(Math.sin(a), Math.cos(a));
+  const velHeading = speed > 3 ? Math.atan2(vel.x, vel.z) : yaw;
+  const signedDrift = speed > 3 ? wrapPi(velHeading - yaw) : 0;
+  if (speed > 3 && prevVelHeading !== null && dt > 0) {
+    const rawRate = THREE.MathUtils.clamp(wrapPi(velHeading - prevVelHeading) / dt, -8, 8);
+    velHeadingRate += (rawRate - velHeadingRate) * (1 - Math.exp(-18 * dt));
+  } else if (speed <= 3) {
+    velHeadingRate *= Math.exp(-6 * dt);
+  }
+  prevVelHeading = speed > 3 ? velHeading : null;
 
   const speedFrac = THREE.MathUtils.clamp(speed / tune.topSpeed, 0, 1);
   const driftFrac = THREE.MathUtils.clamp(driftAngle / (Math.PI / 2), 0, 1);
@@ -2619,13 +2642,42 @@ function stepInner(dt: number) {
     if (handbrake) vel.multiplyScalar(Math.exp(-0.22 * authority * dt));
     vel.x *= Math.exp(-0.12 * dt); vel.z *= Math.exp(-0.12 * dt); // drag
 
+    // Angle-control drift (Alex, 2027-01-01): once sideways, A/D should
+    // control the drift ANGLE, not just rotate the car — steer into the
+    // slide to add angle, counter-steer to hold it and widen the line,
+    // keep countering (especially off throttle) to straighten. Holding
+    // W feeds the angle so the drift sustains; lifting lets grip catch.
+    // The garage's held speed counts as throttle (S = lift), so the
+    // drift station tests the same model as the bowl.
+    // Active only forward, moving, on a real driving surface; reversing,
+    // steep walls and Drift angle control = 0 keep the old rotation model.
+    const angleControl = handbrake && tune.driftAngleControl > 0
+      && speed > 9 && fSpeed > -0.35 * speed && authority > 0.35;
+    // Near zero angle there's no slide to read a sign from yet, so the
+    // steer input itself picks the drift direction (initiation, and
+    // flicking through zero into the opposite drift).
+    const driftSign = driftAngle > 0.02
+      ? (Math.sign(signedDrift) || 1) : (-steerIn || 1);
+    // +1 = steering into the slide, -1 = counter-steering, 0 = neutral.
+    const steerInto = angleControl ? steerIn * -driftSign : 0;
+    const throttleOn = throttle > 0
+      || (garage && garageStation !== "jump" && throttle >= 0);
+
     // Grip: kill sideways velocity. Low while drifting = the car slides
     // along its old line while the nose rotates. That gap is the game.
     // Grip also fades on steep slopes — full grip traversing the bowl
     // wall would cancel the downhill slide and pin the car to the wall.
-    const gripNow = (handbrake
+    let gripNow = (handbrake
       ? tune.driftGrip * curveMul("driftGrip", driftFrac)
       : tune.grip * curveMul("grip", speedFrac)) * authority;
+    if (angleControl && driftAngle > 0.14) {
+      if (!throttleOn && tune.driftSustain > 0)
+        // Lift: grip catches — sideways velocity dies, car straightens.
+        gripNow = Math.max(gripNow,
+          tune.grip * 0.55 * tune.driftSustain * authority);
+      else if (steerInto < 0)
+        gripNow *= 1.6; // counter-steer: front bites, line widens
+    }
     vel.addScaledVector(right, -rSpeed * (1 - Math.exp(-gripNow * dt)));
 
     // Steering: heavier car = yaw chases the target slower. Some steering
@@ -2637,8 +2689,45 @@ function stepInner(dt: number) {
     // past the drift instead of settling. Release Shift to catch grip.
     if (handbrake && steerIn !== 0 && driftAngle > 0.45)
       targetYawVel += steerIn * tune.spin * curveMul("spin", driftFrac);
+    let yawChase = tune.weight * curveMul("weight", speedFrac);
+    if (angleControl) {
+      // Desired rate of change of the drift angle's size, rad/s.
+      // Soft cap: adding angle fades out approaching ~83°, so there's
+      // a window to catch it — but keep steering in past the cap and
+      // it breaks through into the spin, which is still the game.
+      const capFade = THREE.MathUtils.clamp((1.45 - driftAngle) / 0.5, 0, 1);
+      let angleRate: number;
+      if (steerInto > 0) {
+        // Into the slide: add angle, snappier while it's still small
+        // (initiation / flicking into the opposite drift).
+        const initiate = 1 + THREE.MathUtils.clamp(0.5 - driftAngle, 0, 0.5) * 2;
+        angleRate = driftAngle > 1.35
+          ? 0.6 + tune.spin * 0.35 * curveMul("spin", driftFrac) // break into spin
+          : 0.55 * tune.driftAngleControl * initiate * capFade;
+      } else if (steerInto < 0) {
+        // Counter-steer: angle eases down slowly — that IS holding it
+        // (the line widens instead of the car spinning or dying).
+        // Keep countering and it walks through zero into the other
+        // drift; counter + lift straightens properly.
+        angleRate = -0.6 * tune.driftAngleControl;
+      } else if (driftAngle > 0.14 && throttleOn) {
+        angleRate = 0.06 * tune.driftSustain * capFade; // throttle feeds it
+      } else {
+        angleRate = 0; // neutral: hold whatever angle you have
+      }
+      if (!throttleOn && steerInto <= 0 && driftAngle > 0.06)
+        // Lift: straighten, harder the more sideways you are.
+        angleRate -= (0.7 + driftAngle) * tune.driftSustain;
+      // Yaw target that produces that angle rate: the nose must rotate
+      // with the travel direction (velHeadingRate) plus/minus the rate
+      // the gap itself should grow or shrink.
+      targetYawVel = velHeadingRate - driftSign * angleRate;
+      // Direct chase: angle control through the heavy weight lag would
+      // oscillate around the target angle instead of holding it.
+      yawChase = Math.max(yawChase, 8 * tune.driftAngleControl);
+    }
     targetYawVel *= 0.35 + 0.65 * authority;
-    yawVel += (targetYawVel - yawVel) * (1 - Math.exp(-tune.weight * curveMul("weight", speedFrac) * dt));
+    yawVel += (targetYawVel - yawVel) * (1 - Math.exp(-yawChase * dt));
     yaw = Math.atan2(Math.sin(yaw + yawVel * dt), Math.cos(yaw + yawVel * dt));
 
     // Garage constant-speed stations: speed magnitude is held for you
@@ -3088,6 +3177,10 @@ const _upAxis = new THREE.Vector3(0, 1, 0);
         (ghostVel.x * Math.sin(ghostYaw) + ghostVel.z * Math.cos(ghostYaw)) / s, -1, 1))) : 0; })() },
   garageHold, garageBestHold, garageSpinCum,
   driftDeg: THREE.MathUtils.radToDeg(driftAngle),
+  signedDriftDeg: (() => { const s = Math.hypot(vel.x, vel.z);
+    return s > 3 ? THREE.MathUtils.radToDeg(Math.atan2(
+      Math.sin(Math.atan2(vel.x, vel.z) - yaw),
+      Math.cos(Math.atan2(vel.x, vel.z) - yaw))) : 0; })(),
 });
 (window as unknown as { __teleport: (x: number, z: number, y: number) => void }).__teleport =
   (x, z, y) => { pos.set(x, groundHeight(x, z), z); vel.set(0, 0, 0); yaw = y; yawVel = 0; pitch = roll = 0; overturned = false; slideLatch = false; grounded = true; };

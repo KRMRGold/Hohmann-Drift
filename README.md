@@ -19,7 +19,7 @@ npm run dev
 ## Controls
 
 - WASD / arrows — drive
-- Shift — handbrake. Hold it and steer and the drift keeps rotating into a spin. Let go to catch grip facing the new way. In the air, Shift + A/D spins flat just as fast; A/D alone turns gently
+- Shift — handbrake / drift. Once sideways, A/D controls the drift angle: steer into the slide to add angle, counter-steer to hold it and widen the line, keep countering to flick into the opposite drift. Holding W feeds the angle so the drift sustains; lift off and grip catches and straightens the car. Keep steering into a big drift and it breaks through past sideways into the spin. Let go of Shift to catch grip facing the new way. (Drift angle control + Drift sustain sliders dial it; angle control 0 = the old just-rotates model.) In the air, Shift + A/D spins flat just as fast; A/D alone turns gently
 - Space — jump
 - Q / E — barrel roll left / right in the air
 - R / F — front flip / backflip in the air

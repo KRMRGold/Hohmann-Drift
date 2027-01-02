@@ -1,0 +1,41 @@
+# AGENTS.md
+
+One doc for design, architecture, and workflow, so sessions stay consistent. Keep it lean — update it when a rule changes, don't grow it for its own sake. No corpo scaffolding, no docs folder.
+
+## The game
+
+- **Drift with teeth.** Drift into a turn and continue it into a spin, out the other side, still moving. Speed Racer movement, Redline energy, heavier Rocket League-ish handling.
+- The car is a platforming character: jump, drift, spin, barrel roll, front/back flip. How moves are done is the game.
+- Playground first (BeamNG-style bowl, lots to test movement on), puzzly trials later if the movement earns it. Garage with omni-treadmill + TV arena feed is the test rig and eventual car picker.
+- Two cars: Muscle (main, long nose) and Friend car (a friend's shape). Hovercars are a later idea, same controller, different parameters.
+
+## Design rules
+
+- **Tools first.** Inspector sliders for everything feel-related; Alex tweaks and hands back JSON. Handed-back values become defaults (they're "feeling things out," not locked). If Alex maxes a slider, raise the range past it and check internal caps aren't clipping the value.
+- Every slider gets a plain one-line description under it, a ↺ reset, and a ∿ curve where a curve makes sense (slider = base value, curve = multiplier by condition; flat 1× = slider alone).
+- No preset buttons. **Make default** + named **Setups** are Alex's own saves. Copy JSON and Download JSON are separate buttons.
+- Nothing important hidden: controls labeled, active states highlighted, segmented choices side by side instead of dropdowns. Collapsible inspector sections are fine (it's a dense panel).
+- Overturned does not auto-reset; R flips upright. Balanced-vertical tips back onto its wheels instead of soft-locking.
+- Camera: spring chase, closer/lower Forza framing, pitch is a slider + curve and must not tilt down when moving, must follow turns, no push/pull pumping on speed or turns. C cycles chase / hood / cockpit / bumper. Garage camera is detached and fixed-orbit — it watches the treadmill, it is not attached to the car.
+- Test in Chrome, not Brave (web car stuff ran terribly in Brave for Alex). Default speed unit is mph.
+
+## Architecture
+
+- One file: `src/main.ts` (+ `src/style.css`, `index.html`). TypeScript + Vite + Three.js. No physics engine — custom arcade controller where velocity, facing, grip, and rotation are separate dials. Keep it one file until splitting actually hurts.
+- **Fixed 120 Hz physics timestep.** Physics must be identical in first and third person and independent of frame rate. Never step physics per rendered frame with variable dt.
+- **Slope limit:** past ~45–62° ground stops being drivable and becomes a slide — engine/grip fade, momentum untouched. Steep landings slide down instead of sticking or counting as overturned. Depenetration pushes out of cliff faces (ramp backs) instead of embedding or teleporting up.
+- **Quarter-pipe bowl wall:** circular-arc transition tangent to the floor + vert section + coping lip. Momentum rotates up the arc; fast launches and lands back in, slow rolls back down fakie. Not a steep hill.
+- **Angle-control drift:** once sideways, A/D controls drift angle (steer in adds angle with a soft cap, counter holds/widens, keep countering flicks to the opposite drift, past the cap breaks into the spin). W sustains, lifting straightens. Shift+A/D in the air spins flat at ground rate; A/D alone is gentle.
+- Air leveling + landing forgiveness: gentle wheels-down magnetism, pitch strongest, off while flip/roll keys are held, no rescue roof-down. Completed rotations land upright — angle wrap must handle negative rotations (bare JS `%` keeps the sign and broke this once).
+- Roads are splines: control points in code → banked ribbon mesh + collision from samples. New tracks are new point lists, not new systems. Collision is a surface query layered over the bowl heightfield (highest road level at/just below the car), so driving under the spiral stays on the floor and falling onto a loop lands on that loop.
+- **Garage ghost = same state, not a re-simulation.** The TV arena car copies the treadmill car's velocity/yaw/pitch/roll verbatim and advances by the exact per-substep displacement. Any lag (integration, camera yaw smoothing, half-rate feed) reads as "doesn't match." TV camera anchors to ghost ground and follows only part of jump height, or the jump is invisible in frame.
+- Persistence is localStorage: saved default, Setups, car pick + per-car shape, graphics, section fold state. When defaults change, bump the default storage key version so Alex actually starts at the new defaults (Setups untouched). New sliders must flow into Make default / Setups / Export, and old saves pick them up at their defaults.
+- Cheap FPS wins only (render scale, shadow budget, no per-frame allocation). No big optimization pass yet.
+
+## Workflow
+
+- Direct commits to `main`, no PRs. Every push to main auto-deploys GitHub Pages: https://krmrgold.github.io/Hohmann-Drift/
+- Bump the version in `package.json` every push. Update README controls/features in the same push when they change — docs drift is a recurring miss.
+- Verify before calling it done: `npm run build` clean, then drive it headless (real key events) and screenshot the actual game. Test at Alex's handed-back settings, especially maxed ones — bugs hide there, not at defaults. Say plainly what still needs Alex's hands/eyes.
+- Direction/sign bugs are a class here (Q/E roll, cockpit wheel, landing wrap): verify left is left and a completed rotation counts as upright, visually, not just in numbers.
+- No license chosen yet — don't add one without Alex picking.

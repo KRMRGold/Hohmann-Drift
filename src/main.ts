@@ -1,7 +1,7 @@
 import * as THREE from "three";
 import "./style.css";
 
-// hohmanndrift v0.14.1 — movement prototype + garage test mode (G):
+// hohmanndrift v0.15.0 — movement prototype + garage test mode (G):
 // detached observer camera watching the treadmill, TV wall showing the
 // same car driving the real arena (weird-VR rig).
 // The whole point: drift into a turn and keep going, into a spin, out the
@@ -16,7 +16,7 @@ type Tuning = {
   camSpring: number; camDamping: number; camLookahead: number; camPitch: number;
   nose: number; bodyLength: number; bodyWidth: number; bodyHeight: number;
   cabinPos: number; cabinSize: number; wheelSize: number;
-  arenaSize: number; wallHeight: number; wallSteepness: number; rampHeight: number;
+  arenaSize: number; transition: number; vert: number; rampHeight: number;
   waterSkip: number; smoke: number; windLines: number;
   sunAzimuth: number; sunElevation: number;
   roadWidth: number; roadBank: number; guardrails: number;
@@ -45,7 +45,7 @@ const DEFAULTS: Tuning = {
   // Alex maxed arena/wall/ramp again 2027-01-01 at 480/70/20, gentler
   // steepness 0.65, plus engine 73 / top speed 120 (maxed) / grip 2.5 /
   // drift grip 0.2 — defaults now, ranges + internal caps raised past.
-  arenaSize: 480, wallHeight: 70, wallSteepness: 0.65, rampHeight: 20,
+  arenaSize: 480, transition: 62, vert: 8, rampHeight: 20,
   // Water skip threshold (units/s, ~108 km/h), tire smoke, wind lines.
   waterSkip: 30, smoke: 1.3, windLines: 1.2,
   // Movable sun, game-engine style: compass direction + height in the sky.
@@ -54,6 +54,77 @@ const DEFAULTS: Tuning = {
   roadWidth: 48, roadBank: 0.6, guardrails: 1,
 };
 const tune: Tuning = { ...DEFAULTS };
+
+// --- cars ------------------------------------------------------------------
+// Two cars to pick from, in the garage panel and the Car shape section.
+// A car is just a shape: picking one applies its shape sliders, and the
+// sliders still tweak freely after. The pick is remembered, and so is
+// each car's shape as you left it — switch away and back and your
+// tweaks to that car are still there.
+type ShapeKey = "nose" | "bodyLength" | "bodyWidth" | "bodyHeight"
+  | "cabinPos" | "cabinSize" | "wheelSize";
+type CarShape = Pick<Tuning, ShapeKey>;
+const SHAPE_KEYS: ShapeKey[] = [
+  "nose", "bodyLength", "bodyWidth", "bodyHeight", "cabinPos", "cabinSize", "wheelSize",
+];
+type CarId = "muscle" | "friend";
+const CARS: Record<CarId, { label: string; shape: CarShape }> = {
+  // Alex's muscle car: long nose, wide, cabin forward.
+  muscle: {
+    label: "Muscle",
+    shape: {
+      nose: 2.6, bodyLength: 4.95, bodyWidth: 3.55, bodyHeight: 2,
+      cabinPos: 0.45, cabinSize: 1.3, wheelSize: 1.3,
+    },
+  },
+  // Alex's friend made this one: no nose, short, narrow, tall, cabin
+  // all the way back, big wheels. Several sliders at their extremes.
+  friend: {
+    label: "Friend car",
+    shape: {
+      nose: 0, bodyLength: 3.4, bodyWidth: 1.4, bodyHeight: 2.4,
+      cabinPos: -1.6, cabinSize: 1.3, wheelSize: 1.8,
+    },
+  },
+};
+const CAR_KEY = "hohmanndrift-car-v1";
+let currentCar: CarId = "muscle";
+let carPicked = false; // a stored pick overrides the saved default's shape
+const carShapes: Partial<Record<CarId, CarShape>> = {};
+try {
+  const stored = JSON.parse(localStorage.getItem(CAR_KEY) ?? "null") as
+    { car?: unknown; shapes?: Partial<Record<CarId, Partial<CarShape>>> } | null;
+  if (stored && (stored.car === "muscle" || stored.car === "friend")) {
+    currentCar = stored.car;
+    carPicked = true;
+    for (const id of Object.keys(CARS) as CarId[]) {
+      const s = stored.shapes?.[id];
+      if (s && SHAPE_KEYS.every((k) => typeof s[k] === "number" && Number.isFinite(s[k])))
+        carShapes[id] = Object.fromEntries(SHAPE_KEYS.map((k) => [k, s[k]])) as CarShape;
+    }
+  }
+} catch { /* fresh: muscle, default shape */ }
+const currentShape = (): CarShape =>
+  Object.fromEntries(SHAPE_KEYS.map((k) => [k, tune[k]])) as CarShape;
+// Remember the pick + this car's shape as left. Called on pick and on
+// every shape change, so tweaks survive switching and reloads.
+function persistCar() {
+  carShapes[currentCar] = currentShape();
+  try {
+    localStorage.setItem(CAR_KEY, JSON.stringify({ car: currentCar, shapes: carShapes }));
+  } catch { /* session only */ }
+}
+function pickCar(id: CarId) {
+  if (id === currentCar) return;
+  persistCar(); // outgoing car's shape, as left
+  currentCar = id;
+  carPicked = true;
+  Object.assign(tune, carShapes[id] ?? CARS[id].shape);
+  persistCar();
+  buildCar();
+  refreshSliders();
+  renderCarPickers();
+}
 
 // --- curves --------------------------------------------------------------
 // Most driving settings get a curve: x is a normalized input (speed, drift
@@ -134,6 +205,9 @@ function loadDefault(): SavedDefault {
 let savedDefault: SavedDefault = loadDefault();
 // Start where the saved default says.
 Object.assign(tune, savedDefault.tuning);
+// A remembered car pick wins over the saved default's shape (only the
+// shape — every other slider still starts at the default).
+if (carPicked) Object.assign(tune, carShapes[currentCar] ?? CARS[currentCar].shape);
 for (const k of Object.keys(CURVE_X) as CurveKey[])
   curves[k] = savedDefault.curves[k].map((p) => [...p] as Pt);
 
@@ -215,8 +289,8 @@ const SLIDERS: SliderDef[] = [
 ];
 const ARENA_SLIDERS: SliderDef[] = [
   ["arenaSize", "Arena size (flat radius)", 60, 680, 5, "Radius of the flat bowl floor."],
-  ["wallHeight", "Bowl wall height", 6, 100, 1, "How tall the sloped bowl wall is."],
-  ["wallSteepness", "Bowl wall steepness", 0.5, 3.2, 0.05, "Higher = wall climbs faster, more vert."],
+  ["transition", "Quarter-pipe transition (arc radius)", 25, 140, 1, "Radius of the curved wall arc. Bigger = mellower, longer climb. Total wall height = transition + vert."],
+  ["vert", "Quarter-pipe vert (straight section)", 0, 30, 0.5, "Straight vertical section above the arc, under the coping. More vert = launches straighter up."],
   ["rampHeight", "Ramp height", 1, 30, 0.2, "How tall the ramps are."],
   ["waterSkip", "Water skip speed", 12, 60, 1, "Speed needed to skip across the pond. Slower = you sink."],
 ];
@@ -466,18 +540,39 @@ function updateSky() {
 // and an outer slope back down so escaping isn't a soft-lock. Ride the
 // wall fast enough and your velocity rotates up the slope until it points
 // at the sky — you launch, hang, and land back in the bowl.
-const wallRun = () => tune.wallHeight / tune.wallSteepness;
+// Quarter-pipe profile, skate style: a circular-arc transition tangent
+// to the floor (radius = Transition slider), a straight vert section
+// above it (Vert slider), a coping bump at the lip, a flat rim deck,
+// then the outer slope back down so escaping isn't a soft-lock.
+// Total wall height = transition + vert. Momentum is preserved through
+// the arc: velocity is projected onto the surface tangent each step, so
+// it rotates from horizontal to vertical as you climb — launch off the
+// coping, land back in the transition. Too slow and gravity wins on
+// the arc: you roll back down fakie, like a skater who didn't make it.
+const vertRun = () => Math.max(1.5, tune.vert * 0.12); // heightfield vert: steep, not multi-valued
+const wallTop = () => tune.transition + tune.vert;
+const wallRun = () => tune.transition + vertRun() + 8; // arc + vert + coping/rim
 function bowlHeight(x: number, z: number): number {
   const r = Math.hypot(x, z);
-  const R = tune.arenaSize, H = tune.wallHeight, W = wallRun();
+  const R = tune.arenaSize, Rt = tune.transition, Hv = tune.vert;
   if (r <= R) return 0;
-  if (r <= R + W) {
-    const t = (r - R) / W;
-    return H * (1 - Math.sqrt(Math.max(0, 1 - t * t)));
+  if (r <= R + Rt) {
+    // Circular arc: center at (R, Rt) in (r, h) — tangent to the floor
+    // at r=R, tangent vertical at r=R+Rt, height Rt there.
+    const t = (r - R) / Rt;
+    return Rt * (1 - Math.sqrt(Math.max(0, 1 - t * t)));
   }
-  if (r <= R + W + 5) return H; // rim
-  const t = Math.min(1, (r - R - W - 5) / 24);
-  return H * (1 - t * t * (3 - 2 * t)); // outer slope down
+  const vx = R + Rt, dx = vertRun();
+  if (r <= vx + dx) return Rt + Hv * ((r - vx) / dx); // vert section
+  const copingR = vx + dx;
+  if (r <= copingR + 1.6) {
+    // Coping: small rounded bump at the lip you launch off / land on.
+    const t = (r - copingR) / 1.6;
+    return wallTop() + 0.7 * Math.sin(t * Math.PI);
+  }
+  if (r <= copingR + 7) return wallTop(); // rim deck
+  const t = Math.min(1, (r - copingR - 7) / 26);
+  return wallTop() * (1 - t * t * (3 - 2 * t)); // outer slope down
 }
 
 // Ramps: drive up the curved face, leave the lip with whatever velocity
@@ -991,22 +1086,30 @@ function buildArena() {
   camera.far = extent * 5; camera.updateProjectionMatrix();
   // Bowl mesh: polar grid so vertices follow the wall profile cleanly.
   // Vertex-color bands every 10 units + a red lip band read as speed cues.
-  const rings = 72, spokes = 96;
+  const spokes = 128;
+  const radii: number[] = [0];
+  for (let r = 40; r < R; r += 40) radii.push(r);
+  radii.push(R);
+  for (let i = 1; i <= 28; i++) // arc, dense near vert where it bends most
+    radii.push(R + tune.transition * Math.sin((i / 28) * Math.PI / 2));
+  const copingR = R + tune.transition + vertRun();
+  radii.push(copingR, copingR + 0.8, copingR + 1.6, copingR + 7);
+  for (let r = copingR + 13; r < extent; r += 8) radii.push(r);
+  radii.push(extent);
+  const rings = radii.length - 1;
   const posArr: number[] = [], colArr: number[] = [], uvArr: number[] = [], idx: number[] = [];
   // Vertex colors multiply the white tile texture: floor stays white,
   // wall tints pale blue-grey so the slope reads, lip keeps its red band.
   const cFloor = new THREE.Color(0xffffff), cBand = new THREE.Color(0xf2f4f8),
     cWall = new THREE.Color(0xc9d4e6), cLip = new THREE.Color(0xe63b2e);
   for (let i = 0; i <= rings; i++) {
-    // Denser rings on the wall where the profile bends.
-    const t = i / rings;
-    const r = extent * Math.pow(t, 1.35);
+    const r = radii[i];
     for (let j = 0; j <= spokes; j++) {
       const a = (j / spokes) * Math.PI * 2;
       const x = Math.cos(a) * r, z = Math.sin(a) * r;
       posArr.push(x, bowlHeight(x, z), z);
       uvArr.push(x / TILE, z / TILE); // world-space: tiles same size everywhere
-      const c = r > R + W - 1.2 && r < R + W + 1.2 ? cLip
+      const c = r > copingR - 0.4 && r < copingR + 1.7 ? cLip
         : r > R ? cWall
         : Math.floor(r / 40) % 2 ? cBand : cFloor;
       colArr.push(c.r, c.g, c.b);
@@ -1256,6 +1359,31 @@ let garageGuideMat: THREE.MeshBasicMaterial;
   garageGroup.add(sign);
 }
 
+// Car picker row, shared by the garage panel and the inspector's Car
+// shape section. Plain labels, active car highlighted.
+const carPickerBtns: [CarId, HTMLButtonElement][] = [];
+function makeCarPicker(): HTMLElement {
+  const row = document.createElement("div");
+  row.className = "garage-btns";
+  const lab = document.createElement("span");
+  lab.textContent = "Car:";
+  row.appendChild(lab);
+  for (const id of Object.keys(CARS) as CarId[]) {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.textContent = CARS[id].label;
+    b.title = `Drive the ${CARS[id].label} — applies its shape, sliders still tweak after`;
+    b.onclick = () => pickCar(id);
+    carPickerBtns.push([id, b]);
+    row.appendChild(b);
+  }
+  return row;
+}
+function renderCarPickers() {
+  for (const [id, b] of carPickerBtns)
+    b.classList.toggle("active", id === currentCar);
+}
+
 // Garage panel: station buttons + live readout, top-left under the HUD.
 // Plain labels, active station highlighted, nothing hidden behind menus.
 const garagePanel = document.createElement("div");
@@ -1325,11 +1453,12 @@ let garageTvBtn: HTMLButtonElement;
   const hint = document.createElement("div");
   hint.className = "garage-hint";
   hint.textContent = "Drag to orbit the camera · wheel zooms · C cycles views · W/S held speed · 1-4 stations · G back to the bowl · sliders still live";
-  garagePanel.append(title, btnRow, targetRow, camRow, garageReadout, hint);
+  garagePanel.append(title, makeCarPicker(), btnRow, targetRow, camRow, garageReadout, hint);
   document.body.appendChild(garagePanel);
 }
 function renderGaragePanel() {
   garagePanel.classList.toggle("hidden", !garage);
+  renderCarPickers();
   for (const [id, b] of garageStationBtns)
     b.classList.toggle("active", id === garageStation);
   const targets = document.getElementById("garage-targets");
@@ -1734,6 +1863,9 @@ function buildCar() {
   wheels.length = 0;
   steeringWheel = null;
   cockpitHide = [];
+  // (frustumCulled disabled at the end of buildCar: in first person the
+  // camera sits inside the car's bounding spheres, and a culled part
+  // reads as the car disappearing.)
   const half = tune.bodyLength / 2, front = half + tune.nose, W = tune.bodyWidth, H = tune.bodyHeight;
   const total = tune.bodyLength + tune.nose, cs = tune.cabinSize;
   const topY = 0.28 + 0.55 * H;
@@ -1917,6 +2049,7 @@ function buildCar() {
     body.add(pivot);
     wheels.push({ pivot, spin });
   }
+  body.traverse((o) => { o.frustumCulled = false; });
   renderer.shadowMap.needsUpdate = true;
 }
 buildCar();
@@ -1949,7 +2082,13 @@ addEventListener("keydown", (e) => {
   // R on the ground while overturned = flip upright in place. In the air R
   // is still the front flip (held, in step()). Keydown, not held, so holding
   // R through a bad landing doesn't instantly undo the overturn.
-  if (e.code === "KeyR" && grounded && overturned) flipUpright();
+  // R flips upright when overturned on the ground — or clipped into a
+  // road/geometry so grounded never quite registers (friend stuck
+  // overturned on the spiral). Near the surface + slow counts.
+  if (e.code === "KeyR" && overturned
+      && (grounded || pos.y - groundHeight(pos.x, pos.z, pos.y) < 2.5)) flipUpright();
+  if (e.code === "KeyT" && !e.repeat
+      && !(e.target instanceof HTMLInputElement && e.target.type === "text")) reset();
   if (e.code === "KeyU") toggleUnit();
   if (e.code === "KeyC" && !e.repeat &&
       !(e.target instanceof HTMLInputElement && e.target.type === "text")) cycleView();
@@ -2154,7 +2293,7 @@ function refreshSliders() {
     Object.assign(tune, savedDefault.tuning);
     for (const k of Object.keys(CURVE_X) as CurveKey[])
       curves[k] = savedDefault.curves[k].map((p) => [...p] as Pt);
-    buildCar(); buildArena(); updateSky(); refreshSliders(); drawCurve();
+    buildCar(); buildArena(); updateSky(); refreshSliders(); drawCurve(); persistCar();
   };
   inspector.append(makeDefault, resetAll);
 
@@ -2170,7 +2309,7 @@ function refreshSliders() {
     Object.assign(tune, snap.tuning);
     for (const k of Object.keys(CURVE_X) as CurveKey[])
       curves[k] = snap.curves[k].map((p) => [...p] as Pt);
-    buildCar(); buildArena(); updateSky(); refreshSliders(); drawCurve();
+    buildCar(); buildArena(); updateSky(); refreshSliders(); drawCurve(); persistCar();
   };
   const renderSetups = () => {
     setupList.replaceChildren();
@@ -2234,7 +2373,7 @@ function refreshSliders() {
       tune[key] = Number(input.value);
       // Rebuilding geometry on every input tick hitches while dragging;
       // coalesce to at most one rebuild per frame.
-      if (list === SHAPE_SLIDERS) queueRebuild("car");
+      if (list === SHAPE_SLIDERS) { queueRebuild("car"); persistCar(); }
       if (list === ARENA_SLIDERS || list === ROAD_SLIDERS) queueRebuild("arena");
       if (list === SKY_SLIDERS) updateSky();
       refreshSliders();
@@ -2246,7 +2385,7 @@ function refreshSliders() {
       tune[key] = savedDefault.tuning[key];
       if (key in CURVE_X)
         curves[key as CurveKey] = savedDefault.curves[key as CurveKey].map((p) => [...p] as Pt);
-      if (list === SHAPE_SLIDERS) buildCar();
+      if (list === SHAPE_SLIDERS) { buildCar(); persistCar(); }
       if (list === ARENA_SLIDERS || list === ROAD_SLIDERS) buildArena();
       if (list === SKY_SLIDERS) updateSky();
       refreshSliders(); drawCurve();
@@ -2272,8 +2411,15 @@ function refreshSliders() {
     body.append(row, descEl);
     outputs.set(key, out); inputs.set(key, input);
     }
+    return body;
   };
-  addSliders(SHAPE_SLIDERS, "Car shape \u2014 nose first", "shape", true);
+  {
+    const shapeBody = addSliders(SHAPE_SLIDERS, "Car shape \u2014 nose first", "shape", true);
+    const carDesc = document.createElement("p");
+    carDesc.className = "slider-desc";
+    carDesc.textContent = "Pick a car — it applies that car's shape below. Sliders still tweak after, and each car remembers how you left it.";
+    shapeBody.prepend(makeCarPicker(), carDesc);
+  }
   addSliders(SLIDERS, "Driving", "driving", true);
   addSliders(ARENA_SLIDERS, "Arena — bowl + ramps", "arena", false);
   addSliders(ROAD_SLIDERS, "Roads — spiral tower", "roads", false);
@@ -2341,7 +2487,7 @@ function refreshSliders() {
     body.append(row, gfxDesc, shadowRow, unitBtn);
   }
   const settingsJson = () => JSON.stringify(
-    { ...tune, curves, default: savedDefault, setups }, null, 2);
+    { car: currentCar, ...tune, curves, default: savedDefault, setups }, null, 2);
   const copyBtn = document.createElement("button");
   copyBtn.textContent = "Copy JSON";
   copyBtn.title = "Copy settings JSON to the clipboard — no download";
@@ -2379,6 +2525,7 @@ function refreshSliders() {
   note.textContent = "Tab hides this. Make default saves the current sliders + curves as the thing ↺ and Reset all come back to. Setups are named saves of the whole feel. ∿ opens a curve — y multiplies the slider, flat 1× = no change. The move to test: get speed, hold Shift + steer, and don't let go — the drift should keep rotating into a full spin and catch facing the new way.";
   inspector.append(note);
   refreshSliders();
+  renderCarPickers();
 }
 
 // --- physics -------------------------------------------------------------
@@ -2435,8 +2582,28 @@ function stepInner(dt: number) {
     const scrub = 0.35 + 1.85 * authority;
     vel.x *= Math.exp(-scrub * dt); vel.z *= Math.exp(-scrub * dt);
     yawVel *= Math.exp(-scrub * dt);
-    yaw += yawVel * dt;
+    yaw = Math.atan2(Math.sin(yaw + yawVel * dt), Math.cos(yaw + yawVel * dt));
     if (groundN) applySlopeGravity(groundN, dt);
+    // Balanced-vertical soft-lock: nose-up (or tail/side-up) at 0 mph
+    // used to balance forever — overturned, grounded, no torque ever
+    // tipped it over. Gravity tips a vertical car toward the nearest
+    // flat side; exactly vertical falls back toward its wheels.
+    // Roof-down stays roof-down (that's R's job, no auto-righting).
+    const tip = (angle: number, velNow: number): [number, number] => {
+      const a = Math.atan2(Math.sin(angle), Math.cos(angle));
+      if (Math.abs(Math.abs(a) - Math.PI / 2) > 1.35) return [angle, velNow];
+      const target = Math.abs(a) <= Math.PI / 2 + 0.02 ? 0 : Math.sign(a) * Math.PI;
+      const err = Math.atan2(Math.sin(target - a), Math.cos(target - a));
+      // Nudge off exact balance so it always commits to a side.
+      const accel = err * 14 + (Math.abs(err) > 1.4 ? -Math.sign(a) * 3 : 0);
+      velNow = (velNow + accel * dt) * Math.exp(-1.2 * dt);
+      return [a + velNow * dt, velNow];
+    };
+    [pitch, pitchVel] = tip(pitch, pitchVel);
+    [roll, rollVel] = tip(roll, rollVel);
+    // Tipped back onto its wheels = not overturned anymore.
+    const flat = (a: number) => Math.abs(Math.atan2(Math.sin(a), Math.cos(a))) < 0.35;
+    if (flat(pitch) && flat(roll) && Math.hypot(vel.x, vel.z) < 3) overturned = false;
   } else if (grounded) {
     // Engine / brake / reverse. Acceleration multiplies engine force —
     // slider sets overall punch, its curve shapes where in the speed range
@@ -2472,7 +2639,7 @@ function stepInner(dt: number) {
       targetYawVel += steerIn * tune.spin * curveMul("spin", driftFrac);
     targetYawVel *= 0.35 + 0.65 * authority;
     yawVel += (targetYawVel - yawVel) * (1 - Math.exp(-tune.weight * curveMul("weight", speedFrac) * dt));
-    yaw += yawVel * dt;
+    yaw = Math.atan2(Math.sin(yaw + yawVel * dt), Math.cos(yaw + yawVel * dt));
 
     // Garage constant-speed stations: speed magnitude is held for you
     // (direction still comes from grip/steering above), so drift angle
@@ -2497,6 +2664,18 @@ function stepInner(dt: number) {
     // skyward. At the lip that velocity is your launch. Same on ramps.
     const n = groundN!;
     applySlopeGravity(n, dt);
+    // Steep-climb scrub: velocity projection onto the tangent preserves
+    // full speed up a near-vertical wall, and slope gravity (22) is
+    // weak next to current top speed (120) — a wall charge rocketed
+    // straight up to ~2x wall height, hung, and fell back into the
+    // same spot, forever. Bleed speed while climbing past the drive
+    // angle, proportional to how steep and how much of the velocity is
+    // uphill. Traversing/carving keeps its speed; climbing pays.
+    if (authority < 1 && vel.y > 0) {
+      const spd = Math.hypot(vel.x, vel.y, vel.z) || 1;
+      const scrub = Math.exp(-1.5 * (1 - authority) * (vel.y / spd) * dt);
+      vel.multiplyScalar(scrub);
+    }
 
     // Planing: grounded in the pond at skip speed = the surface throws
     // you into a hop. Each landing back on the water bounces again
@@ -2511,8 +2690,10 @@ function stepInner(dt: number) {
     }
     // Body aligns to the slope, plus a little lean into drift.
     const sp = slopePitchRoll(pos.x, pos.z);
-    roll += (sp.roll + (handbrake ? -steerIn * 0.06 : steerIn * 0.04) - roll) * Math.min(1, 14 * dt);
-    pitch += (sp.pitch - pitch) * Math.min(1, 14 * dt);
+    const wrapA = (a: number) => Math.atan2(Math.sin(a), Math.cos(a));
+    roll += wrapA(sp.roll + (handbrake ? -steerIn * 0.06 : steerIn * 0.04) - roll) * Math.min(1, 14 * dt);
+    pitch += wrapA(sp.pitch - pitch) * Math.min(1, 14 * dt);
+    pitch = wrapA(pitch); roll = wrapA(roll);
   } else {
     airTime += dt;
     const airSpinNow = tune.airSpin * curveMul("airSpin", airTime / 1.5) * 3.2;
@@ -2568,6 +2749,12 @@ function stepInner(dt: number) {
     pitchVel = THREE.MathUtils.clamp(pitchVel, -maxSpin, maxSpin);
     rollVel = THREE.MathUtils.clamp(rollVel, -maxSpin, maxSpin);
     roll += rollVel * dt; pitch += pitchVel * dt;
+    // Wrap every step: flipping a bunch must not accumulate unbounded
+    // angles. Big pitch/roll values lose float precision, grounded
+    // alignment then unwinds them the long way (car spinning in place
+    // for seconds), and in first person the car could vanish from
+    // frame. Wrapped, a completed flip is just upright again.
+    pitch = wrapPi(pitch); roll = wrapPi(roll);
     // Air turn: A/D alone is gentle steering, but Shift+A/D spins flat
     // as fast as the ground drift-spin (drift rotation + spin
     // continuation, same curves) — Alex: the air spin should match
@@ -2587,7 +2774,7 @@ function stepInner(dt: number) {
     } else {
       yawVel *= Math.exp(-0.35 * dt);
     }
-    yaw += yawVel * dt; // spin carries into the air
+    yaw = Math.atan2(Math.sin(yaw + yawVel * dt), Math.cos(yaw + yawVel * dt)); // spin carries into the air, wrapped
     // Jump curve = gravity multiplier over hold time while Space is held and
     // rising. Dip it mid-curve for hang time. Letting go early = heavier
     // gravity = short hop. Falling is always plain gravity.
@@ -2647,6 +2834,15 @@ function stepInner(dt: number) {
     }
   }
   let gh = groundHeight(pos.x, pos.z, pos.y);
+  // Swept landing: roadQuery only counts decks at/just below the car's
+  // current height, so falling fast onto the spiral could tunnel
+  // through a deck between steps and drop to the floor (or clip into
+  // the road). If a surface sat between last step's height and this
+  // step's, that surface is the landing, however fast the fall.
+  if (!wasGrounded && vel.y < 2 && prevY > pos.y) {
+    const swept = surfaceAt(pos.x, pos.z, prevY).h;
+    if (swept > gh && swept <= prevY + 1.2) gh = swept;
+  }
   // Meeting the pond surface from the air: fast + shallow = skip bounce
   // (keep most speed, hop again); slow or steep = crash in and sink.
   // Bounce leaves pos.y above the floor with vel.y > 0, so the landing
@@ -2681,7 +2877,12 @@ function stepInner(dt: number) {
   // along-surface part — you slide along the face instead of embedding
   // in it or teleporting up it. Riding a real slope never triggers
   // this: tangent velocity means the rise matches vel.y.
-  if (wasGrounded && !jumped && gh - pos.y > 0.6 + Math.max(0, vel.y) * dt) {
+  if (wasGrounded && !jumped && gh - pos.y > 0.6 + Math.max(0, vel.y) * dt
+      // ...but not while climbing a steep wall: there the ground rising
+      // fast IS the wall, and pushing back downhill made the lip sticky
+      // and bouncy. Ramp backs (horizontal velocity into a cliff) still
+      // trigger it — vel.y is ~0 there.
+      && !(vel.y > 3 && slopeAngle(groundNormal(pos.x, pos.z, pos.y)) > SLOPE_SLIDE)) {
     const n = groundNormal(pos.x, pos.z, pos.y);
     const gradMag = Math.hypot(n.x, n.z) / Math.max(n.y, 0.05);
     const push = Math.min(2, (gh - pos.y - 0.6) / Math.max(gradMag, 1));
@@ -2695,8 +2896,22 @@ function stepInner(dt: number) {
   if (wasGrounded && !jumped) {
     if (gh < pos.y - 0.4) {
       // Ground fell away — ramp lip or crest. Keep the tangent velocity
-      // the slope gave you; that's the airtime.
+      // the slope gave you; that's the airtime. Bowl-wall crest gets the
+      // same vert-lip treatment as below: this path bypassed it, so a
+      // full-speed wall charge launched straight up at full vy, hung
+      // over the lip, and fell back into the same spot. Damp the
+      // vertical, kill outward radial, arc back into the bowl.
       grounded = false; airTime = 0;
+      const rNow = Math.hypot(pos.x, pos.z);
+      if (rNow > tune.arenaSize && vel.y > 5
+          && slopeAngle(groundNormal(prevX, prevZ, prevY)) > 1.0) {
+        const rx = pos.x / (rNow || 1), rz = pos.z / (rNow || 1);
+        const vr = vel.x * rx + vel.z * rz;
+        const inward = Math.max(8, vel.y * 0.3);
+        vel.x -= vr * rx + inward * rx;
+        vel.z -= vr * rz + inward * rz;
+        vel.y *= 0.52;
+      }
     } else {
       pos.y = gh - 0.55 * sinkAmt; // settled into the pond when sunk
       grounded = true;
@@ -2712,8 +2927,9 @@ function stepInner(dt: number) {
         const r = Math.hypot(pos.x, pos.z) || 1;
         const rx = pos.x / r, rz = pos.z / r;
         const vr = vel.x * rx + vel.z * rz;
-        vel.x -= vr * rx + 2 * rx;
-        vel.z -= vr * rz + 2 * rz;
+        const inward = Math.max(8, vel.y * 0.3);
+        vel.x -= vr * rx + inward * rx;
+        vel.z -= vr * rz + inward * rz;
         vel.y *= 0.62;
         grounded = false; airTime = 0;
       }
@@ -2808,6 +3024,14 @@ function stepInner(dt: number) {
     pos.x = GARAGE_CENTER.x; pos.z = GARAGE_CENTER.z;
   }
   if (down("KeyT")) reset();
+  // Out-of-world recovery: NaN state, fell through everything, or
+  // launched clean out of the bowl = back to spawn instead of falling
+  // forever / stuck in geometry with no way back. T also always works.
+  if (!garage && (!Number.isFinite(pos.x + pos.y + pos.z + vel.x + vel.y + vel.z + pitch + roll + yaw)
+      || pos.y < -60
+      || Math.hypot(pos.x, pos.z) > tune.arenaSize + wallRun() + 400)) {
+    reset();
+  }
 }
 
 // --- loop ----------------------------------------------------------------
@@ -2891,6 +3115,9 @@ const _upAxis = new THREE.Vector3(0, 1, 0);
     onRoad = true; roadS = sm.s; roadLat = 0;
   };
 (window as unknown as { __view: () => string }).__view = () => graphics.view;
+(window as unknown as { __physSteps: () => number }).__physSteps = () => physSteps;
+(window as unknown as { __setOrientation: (p: number, r: number, o: boolean) => void })
+  .__setOrientation = (p, r, o) => { pitch = p; roll = r; pitchVel = rollVel = 0; overturned = o; grounded = true; vel.set(0, 0, 0); };
 (window as unknown as {
   __garage: (station?: GarageStation, speed?: number, target?: number) => void;
 }).__garage = (station, speed, target) => {
@@ -2917,13 +3144,28 @@ const _upAxis = new THREE.Vector3(0, 1, 0);
   return THREE.MathUtils.radToDeg(Math.asin(-d.y)); // degrees looking down
 };
 
+// Fixed-timestep physics: 120 steps/sec of simulated time, however
+// fast frames render. Physics used to run once per rendered frame with
+// that frame's dt, so anything that changed frame rate — first person
+// vs chase view, TV feed, a busy scene — slightly changed how the car
+// drove. Now the same inputs over the same simulated time give the
+// same result in every view; rendering just samples the state. Debt
+// beyond 0.1s is dropped (slow-motion under heavy lag, not a spiral).
+const PHYS_DT = 1 / 120;
+let physAcc = 0, physSteps = 0;
 function frame() {
   requestAnimationFrame(frame);
-  const dt = Math.min(clock.getDelta(), 1 / 30);
+  const frameDt = clock.getDelta();
+  const dt = Math.min(frameDt, 1 / 30); // visual smoothing / readouts
   const prevYaw = yaw, prevPitch = pitch, prevRoll = roll;
   const wasGroundedFrame = grounded, prevAirTime = airTime;
-  step(dt);
-  if (!garage) updateProps(dt);
+  physAcc = Math.min(physAcc + frameDt, 0.1);
+  while (physAcc >= PHYS_DT) {
+    step(PHYS_DT);
+    if (!garage) updateProps(PHYS_DT);
+    physAcc -= PHYS_DT;
+    physSteps++;
+  }
   if (garage) {
     // Treadmill ground scrolls opposite velocity; car never leaves center.
     garagePadTex.offset.x += (vel.x * dt) / TILE;
@@ -2959,8 +3201,8 @@ function frame() {
     }
     if (!grounded) {
       garageAirPeak = Math.max(garageAirPeak, pos.y);
-      garagePitchCum += Math.abs(pitch - prevPitch);
-      garageRollCum += Math.abs(roll - prevRoll);
+      garagePitchCum += Math.abs(Math.atan2(Math.sin(pitch - prevPitch), Math.cos(pitch - prevPitch)));
+      garageRollCum += Math.abs(Math.atan2(Math.sin(roll - prevRoll), Math.cos(roll - prevRoll)));
     }
     if (!wasGroundedFrame && grounded && prevAirTime > 0.15)
       garageLastLanding = overturned ? "overturned — R to flip" : "landed on wheels";
@@ -3158,19 +3400,32 @@ function frame() {
   for (const o of cockpitHide) o.visible = graphics.view !== "cockpit";
   if (graphics.view !== "chase") {
     const cs2 = tune.cabinSize, W2 = tune.bodyWidth;
+    const halfL = tune.bodyLength / 2;
     if (graphics.view === "cockpit") {
-      _off.set(-W2 * 0.23, carDims.topY + 0.72 * cs2, tune.cabinPos - 0.42 * cs2);
-      _look.set(-W2 * 0.23, carDims.topY + 0.5 * cs2, carDims.front + 10);
+      // Clamped inside the body: at extreme shapes (friend car: cabin
+      // all the way back, narrow, tall) the raw offset sat behind the
+      // car / inside the roof, so geometry filled the view.
+      _off.set(
+        THREE.MathUtils.clamp(-W2 * 0.23, -W2 / 2 + 0.28, W2 / 2 - 0.28),
+        Math.min(carDims.topY + 0.72 * cs2, carDims.cabinTop - 0.18 * cs2),
+        THREE.MathUtils.clamp(tune.cabinPos - 0.42 * cs2, -halfL + 0.55, carDims.front - 1.2));
+      _look.set(_off.x, carDims.topY + 0.5 * cs2, carDims.front + 10);
     } else if (graphics.view === "hood") {
-      _off.set(0, carDims.topY + 0.95, tune.cabinPos + 0.8 * cs2);
+      // Over the hood itself, ahead of the windshield at any shape —
+      // cabin-relative placement clipped into the glass on the
+      // friend car (cabin -1.6) and blocked the view.
+      const hoodZ = Math.max(tune.cabinPos + 0.8 * cs2, carDims.front - (1.6 + tune.nose) * 0.45);
+      _off.set(0, carDims.topY + 0.55 + 0.35 * tune.bodyHeight, hoodZ);
       _look.set(0, carDims.topY - 0.25, carDims.front + 8);
     } else {
       _off.set(0, 0.72, carDims.front + 0.3);
       _look.set(0, 0.5, carDims.front + 12);
     }
-    _qYaw.setFromAxisAngle(_upAxis, yaw);
-    _qBody.setFromEuler(new THREE.Euler(pitch, 0, roll));
-    const carQuat = _qYaw.multiply(_qBody);
+    // Camera rides the exact quaternion the car mesh is drawn with
+    // (car yaw * body pitch/roll), not a recomputed Euler — after a
+    // bunch of flips the two could disagree and the car left the
+    // first-person frame entirely.
+    const carQuat = _qYaw.copy(car.quaternion).multiply(body.quaternion);
     camera.position.copy(pos).add(_off.applyQuaternion(carQuat));
     camera.up.set(0, 1, 0).applyQuaternion(carQuat);
     camera.lookAt(tmp.copy(pos).add(_look.applyQuaternion(carQuat)));

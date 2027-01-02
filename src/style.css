@@ -35,6 +35,7 @@ body:has(#inspector.hidden) #topbar, body:has(#inspector.hidden) #controls { rig
   background: #1c2036; color: #f2f0ea; cursor: pointer; font: inherit;
 }
 #inspector button:hover { background: #2a2f4d; }
+#inspector button.active { background: #e63b2e; border-color: #e63b2e; font-weight: 700; }
 #inspector .note { color: #aab; line-height: 1.45; }
 
 #inspector h3 { margin: 14px 0 4px; font-size: 12px; text-transform: uppercase; letter-spacing: .08em; color: #ffb3a0; }
